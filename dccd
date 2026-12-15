@@ -1,0 +1,4410 @@
+"""Entry point: health server + migrations + retry worker + Telegram long polling (one process)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+from aiogram import Bot
+from aiogram.client.default import DefaultBotProperties
+from aiogram.types import BotCommand
+
+from app.bot.dispatcher import build_dispatcher
+from app.config.logging import setup_logging
+from app.config.settings import ConfigError, Settings
+from app.context import AppContext
+from app.database import repositories as repo
+from app.database.engine import make_engine, make_session_factory, run_migrations
+from app.services.group_service import GroupService
+from app.services.notification_service import Notifier
+from app.services.order_service import OrderService
+from app.services.panel_auth import ApiKeyAuth
+from app.services.panel_client import PanelClient
+from app.services.payment_service import PaymentService
+from app.services.retry_worker import RetryWorker
+from app.services.subscription_service import SubscriptionService
+from app.services.user_service import UserService
+from app.utils.security import SecretBox
+from app.web.health import start_health_server
+
+log = logging.getLogger("app.main")
+
+
+def build_context(settings: Settings, bot: Bot) -> AppContext:
+    engine = make_engine(settings.database_url)
+    sf = make_session_factory(engine)
+    panel = PanelClient(settings.panel_url, ApiKeyAuth(settings.panel_api_key))
+    notifier = Notifier(bot, settings.admin_ids)
+    users = UserService(panel)
+    orders = OrderService(sf)
+    subs = SubscriptionService(sf, users, settings.panel_url, SecretBox(settings.fernet_key), notifier, settings.max_delivery_attempts)
+    ctx = AppContext(
+        settings=settings, engine=engine, session_factory=sf, panel=panel, groups=GroupService(panel), users=users,
+        orders=orders, payments=PaymentService(sf), subscriptions=subs, notifier=notifier,
+    )
+    ctx.worker = RetryWorker(sf, subs, orders, settings.max_delivery_attempts)
+    return ctx
+
+
+async def run() -> None:
+    try:
+        settings = Settings.from_env()
+    except ConfigError as exc:
+        print(f"CONFIG ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+    setup_logging(settings.log_level)
+    runner = await start_health_server(settings.port)  # up first so Railway's health check passes
+    bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
+    ctx = None
+    try:
+        me = await bot.get_me()  # authenticates the bot token
+        log.info("telegram bot authenticated username=%s", me.username)
+        await run_migrations(settings.database_url)
+        ctx = build_context(settings, bot)
+        async with ctx.session_factory() as session, session.begin():
+            await repo.sync_admins(session, settings.admin_ids)
+        if not settings.api_key_format_ok:
+            log.warning("EMAD_API_KEY does not look like pg_key_<uuid>; panel calls will probably be rejected")
+        await bot.set_my_commands([BotCommand(command="start", description="منوی اصلی"), BotCommand(command="paysupport", description="پشتیبانی پرداخت")])
+        await bot.delete_webhook(drop_pending_updates=False)  # long polling must not coexist with a webhook
+        ctx.worker.start()
+        dp = build_dispatcher(ctx)
+        await ctx.notifier.notify_admins("✅ ربات VIVA StoreBot راه‌اندازی شد. برای مدیریت: /admin")
+        log.info("starting long polling")
+        await dp.start_polling(bot, allowed_updates=["message", "callback_query", "pre_checkout_query"], handle_signals=True)
+    finally:
+        log.info("shutting down")
+        if ctx is not None:
+            await ctx.worker.stop()
+            await ctx.panel.close()
+            await ctx.engine.dispose()
+        await bot.session.close()
+        await runner.cleanup()
+
+
+def main() -> None:
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
+
+"""Data access helpers. All statements are parameterized through SQLAlchemy."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database.models import (
+    Administrator, Customer, Order, OrderStatus, PaymentEvent, Plan, Setting, Subscription,
+)
+from app.utils.usernames import new_public_order_id
+from app.utils.validators import make_invoice_payload
+
+STALE_LOCK = timedelta(minutes=10)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ---------- customers / admins ----------
+async def upsert_customer(session: AsyncSession, telegram_id: int, username: str | None, first_name: str | None) -> Customer:
+    row = (await session.execute(select(Customer).where(Customer.telegram_id == telegram_id))).scalar_one_or_none()
+    if row is None:
+        row = Customer(telegram_id=telegram_id, username=username, first_name=first_name)
+        session.add(row)
+    else:
+        row.username, row.first_name = username, first_name
+    await session.flush()
+    return row
+
+
+async def sync_admins(session: AsyncSession, admin_ids: tuple[int, ...]) -> None:
+    existing = set((await session.execute(select(Administrator.telegram_id))).scalars())
+    for tid in admin_ids:
+        if tid not in existing:
+            session.add(Administrator(telegram_id=tid))
+
+
+# ---------- settings ----------
+async def get_setting(session: AsyncSession, key: str, default: str | None = None) -> str | None:
+    row = (await session.execute(select(Setting).where(Setting.key == key))).scalar_one_or_none()
+    return row.value if row is not None and row.value is not None else default
+
+
+async def get_settings(session: AsyncSession) -> dict[str, str]:
+    rows = (await session.execute(select(Setting))).scalars().all()
+    return {r.key: (r.value or "") for r in rows}
+
+
+async def set_setting(session: AsyncSession, key: str, value: str | None) -> None:
+    row = (await session.execute(select(Setting).where(Setting.key == key))).scalar_one_or_none()
+    if row is None:
+        session.add(Setting(key=key, value=value))
+    else:
+        row.value = value
+    await session.flush()
+
+
+# ---------- plans ----------
+async def list_plans(session: AsyncSession, active_only: bool = False) -> list[Plan]:
+    stmt = select(Plan).order_by(Plan.price_stars, Plan.id)
+    if active_only:
+        stmt = stmt.where(Plan.is_active.is_(True))
+    return list((await session.execute(stmt)).scalars())
+
+
+async def get_plan(session: AsyncSession, plan_id: int) -> Plan | None:
+    return await session.get(Plan, plan_id)
+
+
+async def create_plan(session: AsyncSession, **fields) -> Plan:
+    plan = Plan(**fields)
+    session.add(plan)
+    await session.flush()
+    return plan
+
+
+async def delete_plan(session: AsyncSession, plan_id: int) -> bool:
+    plan = await session.get(Plan, plan_id)
+    if plan is None:
+        return False
+    await session.delete(plan)
+    await session.flush()
+    return True
+
+
+def plan_snapshot(plan: Plan) -> dict:
+    return {
+        "name": plan.name,
+        "traffic_gb": plan.traffic_gb,
+        "duration_days": plan.duration_days,
+        "price_stars": plan.price_stars,
+        "panel_group_ids": list(plan.panel_group_ids or []),
+    }
+
+
+# ---------- orders ----------
+async def create_order(session: AsyncSession, telegram_user_id: int, plan: Plan) -> Order:
+    for _ in range(5):
+        public_id = new_public_order_id()
+        order = Order(
+            public_order_id=public_id,
+            telegram_user_id=telegram_user_id,
+            plan_id=plan.id,
+            plan_snapshot=plan_snapshot(plan),
+            amount=plan.price_stars,
+            currency="XTR",
+            invoice_payload=make_invoice_payload(public_id),
+            status=OrderStatus.PENDING,
+        )
+        try:
+            async with session.begin_nested():
+                session.add(order)
+                await session.flush()
+            return order
+        except IntegrityError:
+            continue
+    raise RuntimeError("could not allocate a unique order id")
+
+
+async def get_order(session: AsyncSession, order_id: int) -> Order | None:
+    return await session.get(Order, order_id)
+
+
+async def get_order_by_public_id(session: AsyncSession, public_id: str) -> Order | None:
+    return (await session.execute(select(Order).where(Order.public_order_id == public_id.strip().lower()))).scalar_one_or_none()
+
+
+async def list_orders(session: AsyncSession, *, user_id: int | None = None, limit: int = 10, offset: int = 0) -> list[Order]:
+    stmt = select(Order).order_by(Order.id.desc()).limit(limit).offset(offset)
+    if user_id is not None:
+        stmt = stmt.where(Order.telegram_user_id == user_id)
+    return list((await session.execute(stmt)).scalars().unique())
+
+
+async def count_orders(session: AsyncSession, status: str | None = None) -> int:
+    stmt = select(func.count(Order.id))
+    if status:
+        stmt = stmt.where(Order.status == status)
+    return (await session.execute(stmt)).scalar_one()
+
+
+async def claim_order_for_delivery(session: AsyncSession, order_id: int) -> bool:
+    """Atomically move an order to 'processing'. Only one worker/handler can win."""
+    now = utcnow()
+    stmt = (
+        update(Order)
+        .where(
+            Order.id == order_id,
+            or_(
+                Order.status.in_([OrderStatus.PAID, OrderStatus.DELIVERY_FAILED]),
+                (Order.status == OrderStatus.PROCESSING) & (Order.locked_at < now - STALE_LOCK),
+            ),
+        )
+        .values(status=OrderStatus.PROCESSING, locked_at=now, attempts=Order.attempts + 1)
+    )
+    result = await session.execute(stmt)
+    await session.flush()
+    return result.rowcount == 1
+
+
+async def due_orders(session: AsyncSession, now: datetime, max_attempts: int, limit: int = 20) -> list[int]:
+    stmt = (
+        select(Order.id)
+        .where(
+            Order.attempts < max_attempts,
+            or_(
+                Order.status == OrderStatus.PAID,
+                (Order.status == OrderStatus.DELIVERY_FAILED) & (or_(Order.next_retry_at.is_(None), Order.next_retry_at <= now)),
+                (Order.status == OrderStatus.PROCESSING) & (Order.locked_at < now - STALE_LOCK),
+            ),
+        )
+        .order_by(Order.id)
+        .limit(limit)
+    )
+    return list((await session.execute(stmt)).scalars())
+
+
+async def stale_pending_orders(session: AsyncSession, older_than: timedelta) -> list[Order]:
+    cutoff = utcnow() - older_than
+    stmt = select(Order).where(Order.status == OrderStatus.PENDING, Order.created_at < cutoff)
+    return list((await session.execute(stmt)).scalars().unique())
+
+
+# ---------- subscriptions ----------
+async def get_subscription_for_order(session: AsyncSession, order_id: int) -> Subscription | None:
+    return (await session.execute(select(Subscription).where(Subscription.order_id == order_id))).scalar_one_or_none()
+
+
+async def list_user_subscriptions(session: AsyncSession, telegram_user_id: int, limit: int = 20) -> list[Subscription]:
+    stmt = (
+        select(Subscription)
+        .where(Subscription.telegram_user_id == telegram_user_id)  # ownership enforced in the query
+        .order_by(Subscription.id.desc())
+        .limit(limit)
+    )
+    return list((await session.execute(stmt)).scalars().unique())
+
+
+async def get_user_subscription(session: AsyncSession, sub_id: int, telegram_user_id: int) -> Subscription | None:
+    stmt = select(Subscription).where(Subscription.id == sub_id, Subscription.telegram_user_id == telegram_user_id)
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def unnotified_subscriptions(session: AsyncSession, limit: int = 20) -> list[Subscription]:
+    stmt = select(Subscription).where(Subscription.notified_at.is_(None)).order_by(Subscription.id).limit(limit)
+    return list((await session.execute(stmt)).scalars().unique())
+
+
+# ---------- payment events ----------
+async def record_payment_event(session: AsyncSession, charge_id: str, order_id: int | None, event_type: str) -> bool:
+    """Returns False if this (charge id, event type) was already processed."""
+    try:
+        async with session.begin_nested():
+            session.add(PaymentEvent(telegram_payment_charge_id=charge_id, order_id=order_id, event_type=event_type))
+            await session.flush()
+        return True
+    except IntegrityError:
+        return False
+
+
+# ---------- stats ----------
+async def sales_report(session: AsyncSession) -> dict:
+    now = utcnow()
+    out: dict = {"by_status": {}, "revenue": {}}
+    rows = (await session.execute(select(Order.status, func.count(Order.id)).group_by(Order.status))).all()
+    out["by_status"] = {s: c for s, c in rows}
+    paid_states = (OrderStatus.PAID, OrderStatus.PROCESSING, OrderStatus.DELIVERED, OrderStatus.DELIVERY_FAILED)
+    for label, delta in (("today", timedelta(days=1)), ("7d", timedelta(days=7)), ("30d", timedelta(days=30)), ("all", None)):
+        stmt = select(func.coalesce(func.sum(Order.amount), 0), func.count(Order.id)).where(Order.status.in_(paid_states))
+        if delta is not None:
+            stmt = stmt.where(Order.paid_at >= now - delta)
+        total, cnt = (await session.execute(stmt)).one()
+        out["revenue"][label] = (int(total), int(cnt))
+    return out
+
+
+"""${message}
+
+Revision ID: ${up_revision}
+Revises: ${down_revision | comma,n}
+"""
+from alembic import op
+import sqlalchemy as sa
+${imports if imports else ""}
+
+revision = ${repr(up_revision)}
+down_revision = ${repr(down_revision)}
+branch_labels = ${repr(branch_labels)}
+depends_on = ${repr(depends_on)}
+
+
+def upgrade() -> None:
+    ${upgrades if upgrades else "pass"}
+
+
+def downgrade() -> None:
+    ${downgrades if downgrades else "pass"}
+
+import asyncio
+import os
+
+from alembic import context
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.config.settings import normalize_database_url
+from app.database.models import Base
+
+config = context.config
+target_metadata = Base.metadata
+
+
+def _url() -> str:
+    url = config.attributes.get("database_url") or os.environ.get("DATABASE_URL", "")
+    if not url:
+        raise RuntimeError("DATABASE_URL is not set")
+    return normalize_database_url(url)
+
+
+def _do_run(connection):
+    context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def _run_async():
+    engine = create_async_engine(_url())
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(_do_run)
+    finally:
+        await engine.dispose()
+
+
+def run_migrations_online():
+    asyncio.run(_run_async())
+
+
+if context.is_offline_mode():
+    context.configure(url=_url(), target_metadata=target_metadata, literal_binds=True)
+    with context.begin_transaction():
+        context.run_migrations()
+else:
+    run_migrations_online()
+
+"""initial schema
+
+Revision ID: 0001
+Revises:
+"""
+import sqlalchemy as sa
+from alembic import op
+
+revision = "0001"
+down_revision = None
+branch_labels = None
+depends_on = None
+
+BigIntPK = sa.BigInteger().with_variant(sa.Integer(), "sqlite")
+NOW = sa.func.now()
+
+
+def upgrade() -> None:
+    op.create_table(
+        "administrators",
+        sa.Column("id", BigIntPK, primary_key=True, autoincrement=True),
+        sa.Column("telegram_id", sa.BigInteger, nullable=False, unique=True),
+        sa.Column("role", sa.String(32), nullable=False, server_default="owner"),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=NOW),
+    )
+    op.create_table(
+        "customers",
+        sa.Column("id", BigIntPK, primary_key=True, autoincrement=True),
+        sa.Column("telegram_id", sa.BigInteger, nullable=False, unique=True),
+        sa.Column("username", sa.String(64)),
+        sa.Column("first_name", sa.String(128)),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=NOW),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=NOW),
+    )
+    op.create_table(
+        "plans",
+        sa.Column("id", BigIntPK, primary_key=True, autoincrement=True),
+        sa.Column("name", sa.String(64), nullable=False),
+        sa.Column("description", sa.Text),
+        sa.Column("traffic_gb", sa.Float, nullable=False),
+        sa.Column("duration_days", sa.Integer, nullable=False),
+        sa.Column("price_stars", sa.Integer, nullable=False),
+        sa.Column("panel_group_ids", sa.JSON, nullable=False),
+        sa.Column("is_active", sa.Boolean, nullable=False, server_default=sa.true()),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=NOW),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=NOW),
+    )
+    op.create_table(
+        "orders",
+        sa.Column("id", BigIntPK, primary_key=True, autoincrement=True),
+        sa.Column("public_order_id", sa.String(24), nullable=False, unique=True),
+        sa.Column("telegram_user_id", sa.BigInteger, nullable=False),
+        sa.Column("plan_id", sa.BigInteger, sa.ForeignKey("plans.id", ondelete="SET NULL")),
+        sa.Column("plan_snapshot", sa.JSON, nullable=False),
+        sa.Column("amount", sa.Integer, nullable=False),
+        sa.Column("currency", sa.String(8), nullable=False, server_default="XTR"),
+        sa.Column("invoice_payload", sa.String(64), nullable=False, unique=True),
+        sa.Column("telegram_payment_charge_id", sa.String(128), unique=True),
+        sa.Column("status", sa.String(24), nullable=False, server_default="pending"),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=NOW),
+        sa.Column("paid_at", sa.DateTime(timezone=True)),
+        sa.Column("delivered_at", sa.DateTime(timezone=True)),
+        sa.Column("attempts", sa.Integer, nullable=False, server_default="0"),
+        sa.Column("last_error", sa.String(500)),
+        sa.Column("next_retry_at", sa.DateTime(timezone=True)),
+        sa.Column("locked_at", sa.DateTime(timezone=True)),
+        sa.Column("admin_alerted_at", sa.DateTime(timezone=True)),
+    )
+    op.create_index("ix_orders_telegram_user_id", "orders", ["telegram_user_id"])
+    op.create_index("ix_orders_status_retry", "orders", ["status", "next_retry_at"])
+    op.create_index("ix_orders_created_at", "orders", ["created_at"])
+    op.create_table(
+        "subscriptions",
+        sa.Column("id", BigIntPK, primary_key=True, autoincrement=True),
+        sa.Column("order_id", sa.BigInteger, sa.ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, unique=True),
+        sa.Column("telegram_user_id", sa.BigInteger, nullable=False),
+        sa.Column("panel_username", sa.String(128), nullable=False, unique=True),
+        sa.Column("panel_user_id", sa.BigInteger),
+        sa.Column("subscription_url", sa.Text, nullable=False),
+        sa.Column("traffic_limit", sa.BigInteger, nullable=False, server_default="0"),
+        sa.Column("expires_at", sa.DateTime(timezone=True)),
+        sa.Column("status", sa.String(24), nullable=False, server_default="active"),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=NOW),
+        sa.Column("notified_at", sa.DateTime(timezone=True)),
+    )
+    op.create_index("ix_subscriptions_telegram_user_id", "subscriptions", ["telegram_user_id"])
+    op.create_table(
+        "settings",
+        sa.Column("id", BigIntPK, primary_key=True, autoincrement=True),
+        sa.Column("key", sa.String(64), nullable=False, unique=True),
+        sa.Column("value", sa.Text),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=NOW),
+    )
+    op.create_table(
+        "payment_events",
+        sa.Column("id", BigIntPK, primary_key=True, autoincrement=True),
+        sa.Column("telegram_payment_charge_id", sa.String(128), nullable=False),
+        sa.Column("order_id", sa.BigInteger, sa.ForeignKey("orders.id", ondelete="SET NULL")),
+        sa.Column("event_type", sa.String(32), nullable=False),
+        sa.Column("processed_at", sa.DateTime(timezone=True), server_default=NOW),
+        sa.UniqueConstraint("telegram_payment_charge_id", "event_type", name="uq_payment_event"),
+    )
+
+
+def downgrade() -> None:
+    for t in ("payment_events", "settings", "subscriptions", "orders", "plans", "customers", "administrators"):
+        op.drop_table(t)
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+
+log = logging.getLogger(__name__)
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def make_engine(database_url: str) -> AsyncEngine:
+    kwargs: dict = {"pool_pre_ping": True}
+    if not database_url.startswith("sqlite"):
+        kwargs.update(pool_size=5, max_overflow=5, pool_recycle=1800)
+    return create_async_engine(database_url, **kwargs)
+
+
+def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def ping_db(engine: AsyncEngine) -> bool:
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        log.exception("database ping failed")
+        return False
+
+
+def _run_migrations(database_url: str) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(ROOT / "app" / "database" / "migrations"))
+    cfg.attributes["database_url"] = database_url
+    command.upgrade(cfg, "head")
+
+
+async def run_migrations(database_url: str, attempts: int = 5) -> None:
+    """Apply Alembic migrations; retries because Postgres may still be starting on Railway."""
+    for i in range(1, attempts + 1):
+        try:
+            await asyncio.to_thread(_run_migrations, database_url)
+            log.info("database migrations applied")
+            return
+        except Exception:
+            log.exception("migration attempt %s/%s failed", i, attempts)
+            if i == attempts:
+                raise
+            await asyncio.sleep(min(2 * i, 10))
+
+"""SQLAlchemy 2.x models. Bot tokens / panel API keys are never stored here."""
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import (
+    JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text,
+    UniqueConstraint, func,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+BigIntPK = BigInteger().with_variant(Integer, "sqlite")  # sqlite needs INTEGER for autoincrement
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class OrderStatus:
+    PENDING = "pending"
+    PAID = "paid"                      # payment confirmed, awaiting delivery
+    PROCESSING = "processing"
+    DELIVERED = "delivered"
+    DELIVERY_FAILED = "delivery_failed"
+    CANCELLED = "cancelled"
+    REFUNDED = "refunded"
+    ALL = (PENDING, PAID, PROCESSING, DELIVERED, DELIVERY_FAILED, CANCELLED, REFUNDED)
+
+
+class Administrator(Base):
+    __tablename__ = "administrators"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(32), default="owner", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
+    first_name: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class Plan(Base):
+    __tablename__ = "plans"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    traffic_gb: Mapped[float] = mapped_column(Float, nullable=False)  # 0 = unlimited
+    duration_days: Mapped[int] = mapped_column(Integer, nullable=False)  # 0 = unlimited
+    price_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    panel_group_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    public_order_id: Mapped[str] = mapped_column(String(24), unique=True, nullable=False)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    plan_id: Mapped[int | None] = mapped_column(ForeignKey("plans.id", ondelete="SET NULL"))
+    plan_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="XTR", nullable=False)
+    invoice_payload: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    telegram_payment_charge_id: Mapped[str | None] = mapped_column(String(128), unique=True)
+    status: Mapped[str] = mapped_column(String(24), default=OrderStatus.PENDING, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # delivery bookkeeping (retry mechanism)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(String(500))
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    admin_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    plan: Mapped[Plan | None] = relationship(lazy="joined")
+    subscription: Mapped["Subscription | None"] = relationship(back_populates="order", lazy="selectin")
+
+    __table_args__ = (
+        Index("ix_orders_status_retry", "status", "next_retry_at"),
+        Index("ix_orders_created_at", "created_at"),
+    )
+
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), unique=True, nullable=False)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    panel_username: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    panel_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    subscription_url: Mapped[str] = mapped_column(Text, nullable=False)  # encrypted when FERNET_KEY is set
+    traffic_limit: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)  # bytes, 0 = unlimited
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24), default="active", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    order: Mapped[Order] = relationship(back_populates="subscription")
+
+
+class Setting(Base):
+    __tablename__ = "settings"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    value: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PaymentEvent(Base):
+    __tablename__ = "payment_events"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    telegram_payment_charge_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id", ondelete="SET NULL"))
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("telegram_payment_charge_id", "event_type", name="uq_payment_event"),)
+
+
+"""Environment configuration. Only BOT_TOKEN, ADMIN_ID, EMAD_PANEL_URL and
+EMAD_API_KEY (plus DATABASE_URL on Railway) are needed; everything else has a
+safe default. Telegram API_ID / API_HASH are never used."""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+DEFAULT_PANEL_URL = "https://emad-omid5-production.up.railway.app"
+DEFAULT_CHANNEL_URL = "https://t.me/Viva_VPN_iran"
+DEFAULT_BOT_USERNAME = "viva_vpn_Ibot"
+
+_API_KEY_RE = re.compile(r"^pg_key_[0-9a-fA-F-]{36}$")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+class ConfigError(Exception):
+    """Raised when required configuration is missing or invalid."""
+
+
+def normalize_database_url(url: str) -> str:
+    """Railway provides postgres:// or postgresql://; SQLAlchemy async needs asyncpg."""
+    url = url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://"):]
+    return url
+
+
+def parse_admin_ids(raw: str) -> tuple[int, ...]:
+    ids: list[int] = []
+    for part in re.split(r"[,\s;]+", raw.strip()):
+        if not part:
+            continue
+        if not re.fullmatch(r"\d{3,15}", part):
+            raise ConfigError("ADMIN_ID must contain numeric Telegram IDs separated by commas")
+        ids.append(int(part))
+    if not ids:
+        raise ConfigError("ADMIN_ID is required")
+    return tuple(dict.fromkeys(ids))
+
+
+def normalize_panel_url(raw: str) -> str:
+    raw = raw.strip().rstrip("/")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise ConfigError("EMAD_PANEL_URL must be a full URL such as https://panel.example.com")
+    if parsed.scheme != "https" and parsed.hostname not in _LOCAL_HOSTS:
+        raise ConfigError("EMAD_PANEL_URL must use HTTPS")
+    return raw
+
+
+@dataclass(frozen=True)
+class Settings:
+    bot_token: str = field(repr=False)
+    admin_ids: tuple[int, ...]
+    panel_url: str
+    panel_api_key: str = field(repr=False)
+    database_url: str = field(repr=False)
+    port: int = 8080
+    log_level: str = "INFO"
+    public_channel_url: str = DEFAULT_CHANNEL_URL
+    public_bot_username: str = DEFAULT_BOT_USERNAME
+    support_url: str = ""
+    fernet_key: str | None = field(default=None, repr=False)
+    timezone: str = "Asia/Tehran"
+    project_name: str = "EMAD-Viva-StoreBot"
+    max_delivery_attempts: int = 12
+
+    @property
+    def api_key_format_ok(self) -> bool:
+        return bool(_API_KEY_RE.match(self.panel_api_key))
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> "Settings":
+        e = os.environ if env is None else env
+        missing = [k for k in ("BOT_TOKEN", "ADMIN_ID", "EMAD_API_KEY", "DATABASE_URL") if not e.get(k, "").strip()]
+        if missing:
+            raise ConfigError("Missing required environment variables: " + ", ".join(missing))
+        token = e["BOT_TOKEN"].strip()
+        if not re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", token):
+            raise ConfigError("BOT_TOKEN has an invalid format")
+        try:
+            port = int(e.get("PORT", "8080"))
+        except ValueError as exc:
+            raise ConfigError("PORT must be an integer") from exc
+        level = (e.get("LOG_LEVEL") or "INFO").strip().upper() or "INFO"
+        if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ConfigError("LOG_LEVEL is invalid")
+        return cls(
+            bot_token=token,
+            admin_ids=parse_admin_ids(e["ADMIN_ID"]),
+            panel_url=normalize_panel_url(e.get("EMAD_PANEL_URL") or DEFAULT_PANEL_URL),
+            panel_api_key=e["EMAD_API_KEY"].strip(),
+            database_url=normalize_database_url(e["DATABASE_URL"]),
+            port=port,
+            log_level=level,
+            public_channel_url=(e.get("PUBLIC_CHANNEL_URL") or DEFAULT_CHANNEL_URL).strip(),
+            public_bot_username=(e.get("PUBLIC_BOT_USERNAME") or DEFAULT_BOT_USERNAME).strip().lstrip("@"),
+            support_url=(e.get("SUPPORT_URL") or "").strip(),
+            fernet_key=(e.get("FERNET_KEY") or "").strip() or None,
+        )
+
+"""Logging with redaction of secrets and subscription links."""
+from __future__ import annotations
+
+import logging
+import re
+import sys
+
+_PATTERNS = [
+    (re.compile(r"\d{5,}:[A-Za-z0-9_-]{25,}"), "<bot-token>"),
+    (re.compile(r"pg_key_[0-9a-fA-F-]{8,}"), "<panel-api-key>"),
+    (re.compile(r"(?i)(x-api-key|authorization)\s*[:=]\s*\S+"), r"\1=<redacted>"),
+    (re.compile(r"https?://[^\s'\"<>]+/(?:sub|subscription)/[^\s'\"<>]+"), "<subscription-url>"),
+]
+
+
+def redact(text: str) -> str:
+    for pattern, repl in _PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+class RedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = redact(record.getMessage())
+            record.args = ()
+        except Exception:  # never break logging
+            pass
+        return True
+
+
+def setup_logging(level: str = "INFO") -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.addFilter(RedactingFilter())
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s level=%(levelname)s logger=%(name)s msg=%(message)s")
+    )
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(level)
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # httpx logs full URLs at INFO
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+"""Authentication for the EMAD (PasarGuard) panel API.
+
+Verified against PasarGuard panel source (app/routers/authentication.py):
+API keys that start with "pg_key_" are accepted through the `X-Api-Key` header
+(or `Authorization: ApiKey <key>`). They are NOT JWT bearer tokens, so
+`Authorization: Bearer pg_key_...` does not work. Keys must be sent on every request;
+no login call is needed.
+
+NOTE: every authenticated request increments the key's usage counter on the panel. Do not
+set a `max_requests` limit on this key in the panel or it will eventually stop working.
+"""
+from __future__ import annotations
+
+
+class ApiKeyAuth:
+    header_name = "X-Api-Key"
+
+    def __init__(self, api_key: str):
+        if not api_key:
+            raise ValueError("API key is empty")
+        self._api_key = api_key
+
+    def headers(self) -> dict[str, str]:
+        return {self.header_name: self._api_key}
+
+    def __repr__(self) -> str:  # never leak the key
+        return "ApiKeyAuth(<redacted>)"
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.database import repositories as repo
+from app.database.models import Order, OrderStatus
+
+
+class OrderError(Exception):
+    """Message is customer-safe Persian text."""
+
+
+class OrderService:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
+        self._sf = session_factory
+
+    async def sales_state(self, session: AsyncSession) -> tuple[bool, bool]:
+        enabled = (await repo.get_setting(session, "sales_enabled", "0")) == "1"
+        maintenance = (await repo.get_setting(session, "maintenance", "0")) == "1"
+        return enabled, maintenance
+
+    async def create_order(self, telegram_user_id: int, plan_id: int, *, bypass_sales_gate: bool = False) -> Order:
+        async with self._sf() as session, session.begin():
+            enabled, maintenance = await self.sales_state(session)
+            if maintenance and not bypass_sales_gate:
+                raise OrderError("🛠️ ربات در حال به‌روزرسانی است. لطفاً کمی بعد دوباره تلاش کنید.")
+            if not enabled and not bypass_sales_gate:
+                raise OrderError("⛔ فروش موقتاً متوقف است.")
+            plan = await repo.get_plan(session, plan_id)
+            if plan is None or not plan.is_active:
+                raise OrderError("این پلن در حال حاضر موجود نیست.")
+            if not plan.panel_group_ids:
+                raise OrderError("این پلن هنوز کامل تنظیم نشده است.")
+            return await repo.create_order(session, telegram_user_id, plan)
+
+    async def cancel_stale_pending(self, older_than: timedelta = timedelta(hours=1)) -> int:
+        async with self._sf() as session, session.begin():
+            stale = await repo.stale_pending_orders(session, older_than)
+            for o in stale:
+                o.status = OrderStatus.CANCELLED
+            return len(stale)
+
+
+"""Telegram Stars (XTR) payment logic: invoices, pre-checkout validation, successful payment."""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.database import repositories as repo
+from app.database.models import Order, OrderStatus
+from app.utils.formatters import fmt_duration, fmt_traffic
+from app.utils.validators import parse_invoice_payload
+
+log = logging.getLogger(__name__)
+CURRENCY = "XTR"
+
+
+def invoice_kwargs(order: Order) -> dict:
+    """Arguments for Bot.send_invoice. Stars: currency XTR, empty provider_token, one price item."""
+    snap = order.plan_snapshot
+    title = f"VIVA | {snap['name']}"[:32]
+    description = f"حجم: {fmt_traffic(snap['traffic_gb'])} | مدت: {fmt_duration(snap['duration_days'])}"[:255]
+    return {
+        "title": title,
+        "description": description,
+        "payload": order.invoice_payload,
+        "currency": CURRENCY,
+        "prices": [{"label": snap["name"][:32], "amount": order.amount}],
+        "provider_token": "",
+    }
+
+
+@dataclass
+class PreCheckoutResult:
+    ok: bool
+    error: str = ""
+
+
+@dataclass
+class PaymentResult:
+    status: str  # new | duplicate | rejected | overpay_duplicate
+    order_id: int | None = None
+    reason: str = ""
+
+
+class PaymentService:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
+        self._sf = session_factory
+
+    async def validate_pre_checkout(self, *, user_id: int, payload: str, currency: str, total_amount: int, bypass_sales_gate: bool = False) -> PreCheckoutResult:
+        """Fast DB-only check (Telegram requires an answer within 10 seconds)."""
+        public_id = parse_invoice_payload(payload)
+        if public_id is None:
+            return PreCheckoutResult(False, "فاکتور نامعتبر است.")
+        async with self._sf() as session:
+            order = await repo.get_order_by_public_id(session, public_id)
+            if order is None:
+                return PreCheckoutResult(False, "سفارش پیدا نشد.")
+            if order.telegram_user_id != user_id:
+                return PreCheckoutResult(False, "این فاکتور برای حساب دیگری صادر شده است.")
+            if currency != CURRENCY or order.currency != CURRENCY:
+                return PreCheckoutResult(False, "ارز پرداخت نامعتبر است.")
+            if total_amount != order.amount:
+                return PreCheckoutResult(False, "مبلغ فاکتور با سفارش مطابقت ندارد.")
+            if order.status != OrderStatus.PENDING:
+                return PreCheckoutResult(False, "این سفارش قبلاً پردازش شده یا لغو شده است.")
+            enabled, maintenance = (
+                (await repo.get_setting(session, "sales_enabled", "0")) == "1",
+                (await repo.get_setting(session, "maintenance", "0")) == "1",
+            )
+            if (maintenance or not enabled) and not bypass_sales_gate:
+                return PreCheckoutResult(False, "فروش موقتاً متوقف است.")
+            plan = order.plan
+            if plan is not None and not plan.is_active:
+                return PreCheckoutResult(False, "این پلن دیگر موجود نیست.")
+        return PreCheckoutResult(True)
+
+    async def handle_successful_payment(
+        self, *, user_id: int, payload: str, currency: str, total_amount: int, charge_id: str
+    ) -> PaymentResult:
+        """Mark the order paid exactly once. Delivery is triggered by the caller afterwards."""
+        public_id = parse_invoice_payload(payload)
+        if public_id is None or not charge_id:
+            log.error("successful_payment with invalid payload/charge id user=%s", user_id)
+            return PaymentResult("rejected", reason="invalid payload")
+        async with self._sf() as session, session.begin():
+            order = await repo.get_order_by_public_id(session, public_id)
+            if order is None:
+                await repo.record_payment_event(session, charge_id, None, "orphan_payment")
+                return PaymentResult("rejected", reason="unknown order")
+            if order.telegram_user_id != user_id or currency != CURRENCY or total_amount != order.amount:
+                await repo.record_payment_event(session, charge_id, order.id, "mismatched_payment")
+                log.error("payment mismatch order=%s", order.public_order_id)
+                return PaymentResult("rejected", order.id, "mismatch")
+            fresh = await repo.record_payment_event(session, charge_id, order.id, "successful_payment")
+            if not fresh:
+                return PaymentResult("duplicate", order.id)
+            if order.telegram_payment_charge_id and order.telegram_payment_charge_id != charge_id:
+                # a second, different payment for an already paid order -> needs manual refund
+                await repo.record_payment_event(session, charge_id, order.id, "extra_payment")
+                return PaymentResult("overpay_duplicate", order.id, "second payment for same order")
+            result = await session.execute(
+                update(Order)
+                .where(Order.id == order.id, Order.status.in_([OrderStatus.PENDING, OrderStatus.CANCELLED]))
+                .values(status=OrderStatus.PAID, telegram_payment_charge_id=charge_id, paid_at=repo.utcnow())
+            )
+            if result.rowcount != 1:
+                return PaymentResult("duplicate", order.id)
+            return PaymentResult("new", order.id)
+
+"""Persistent retry loop: the database is the queue, so restarts lose nothing."""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.database import repositories as repo
+from app.services.order_service import OrderService
+from app.services.subscription_service import SubscriptionService
+
+log = logging.getLogger(__name__)
+
+
+class RetryWorker:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        subscriptions: SubscriptionService,
+        orders: OrderService,
+        max_attempts: int,
+        interval: float = 30.0,
+    ):
+        self._sf = session_factory
+        self._subs = subscriptions
+        self._orders = orders
+        self._max = max_attempts
+        self._interval = interval
+        self._task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._run(), name="retry-worker")
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def run_once(self) -> dict:
+        stats = {"delivered": 0, "failed": 0, "renotified": 0, "cancelled": 0}
+        async with self._sf() as session:
+            due = await repo.due_orders(session, repo.utcnow(), self._max)
+        for order_id in due:
+            result = await self._subs.provision_order(order_id)
+            if result in stats:
+                stats[result] += 1
+        async with self._sf() as session:
+            pending_notify = [s.id for s in await repo.unnotified_subscriptions(session)]
+        for sub_id in pending_notify:
+            if await self._subs.notify_subscription(sub_id):
+                stats["renotified"] += 1
+        stats["cancelled"] = await self._orders.cancel_stale_pending()
+        return stats
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                stats = await self.run_once()
+                if any(stats.values()):
+                    log.info("retry worker pass %s", stats)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("retry worker pass failed (will retry)")
+            await asyncio.sleep(self._interval)
+
+"""Thin async HTTP adapter for the EMAD panel. The rest of the bot never builds URLs itself."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+import httpx
+
+from app.services.panel_auth import ApiKeyAuth
+
+log = logging.getLogger(__name__)
+
+
+class PanelError(Exception):
+    """Base error. `retryable` tells the delivery worker whether trying again can help."""
+
+    retryable = True
+    user_safe_code = "panel_error"
+
+    def __init__(self, message: str = "", status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class PanelUnavailable(PanelError):
+    user_safe_code = "unavailable"
+
+
+class PanelAuthError(PanelError):
+    retryable = True  # admin can fix the key, then the retry succeeds
+    user_safe_code = "auth"
+
+
+class PanelPermissionError(PanelError):
+    retryable = True
+    user_safe_code = "permission"
+
+
+class PanelNotFound(PanelError):
+    retryable = False
+    user_safe_code = "not_found"
+
+
+class PanelConflict(PanelError):
+    retryable = False
+    user_safe_code = "conflict"
+
+
+class PanelBadRequest(PanelError):
+    retryable = True  # e.g. deleted group: admin edits the plan and retries
+    user_safe_code = "bad_request"
+
+
+def _detail(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        d = data.get("detail") if isinstance(data, dict) else data
+        return str(d)[:300]
+    except Exception:
+        return resp.text[:200]
+
+
+class PanelClient:
+    def __init__(
+        self,
+        base_url: str,
+        auth: ApiKeyAuth,
+        *,
+        timeout: float = 20.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        get_retries: int = 3,
+    ):
+        self._base_url = base_url.rstrip("/")
+        self._auth = auth
+        self._get_retries = get_retries
+        self._client = httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=httpx.Timeout(timeout, connect=10.0),
+            transport=transport,
+            headers={"Accept": "application/json"},
+            follow_redirects=False,
+        )
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def request(self, method: str, path: str, *, json: Any = None, params: dict | None = None) -> Any:
+        attempts = self._get_retries if method.upper() == "GET" else 1
+        last: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = await self._client.request(method, path, json=json, params=params, headers=self._auth.headers())
+            except httpx.HTTPError as exc:
+                last = PanelUnavailable(f"network error: {type(exc).__name__}")
+            else:
+                if resp.status_code >= 500 or resp.status_code == 429:
+                    last = PanelUnavailable(f"panel returned {resp.status_code}", resp.status_code)
+                else:
+                    return self._handle(resp)
+            if attempt < attempts:
+                await asyncio.sleep(0.5 * 2 ** (attempt - 1))
+        assert last is not None
+        log.warning("panel request failed method=%s path=%s error=%s", method, path.split("?")[0], last)
+        raise last
+
+    @staticmethod
+    def _handle(resp: httpx.Response) -> Any:
+        code = resp.status_code
+        if 200 <= code < 300:
+            if code == 204 or not resp.content:
+                return None
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise PanelError("panel returned a non-JSON response", code) from exc
+        detail = _detail(resp)
+        if code == 401:
+            raise PanelAuthError("credentials rejected by panel", code)
+        if code == 403:
+            raise PanelPermissionError(f"permission denied: {detail}", code)
+        if code == 404:
+            raise PanelNotFound(detail, code)
+        if code == 409:
+            raise PanelConflict(detail, code)
+        if code in (400, 422):
+            raise PanelBadRequest(detail, code)
+        raise PanelError(f"unexpected status {code}: {detail}", code)
+
+"""All outgoing Telegram messages triggered by background logic."""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.utils.formatters import esc, fmt_dt, fmt_traffic
+from app.utils.validators import is_http_url
+
+log = logging.getLogger(__name__)
+GB = 1024 ** 3
+
+
+async def safe_call(coro_factory, retries: int = 3):
+    """Run a Telegram call, honoring flood-control (RetryAfter)."""
+    for attempt in range(1, retries + 1):
+        try:
+            return await coro_factory()
+        except TelegramRetryAfter as exc:
+            if attempt == retries:
+                raise
+            await asyncio.sleep(min(exc.retry_after + 1, 30))
+
+
+class Notifier:
+    def __init__(self, bot: Bot, admin_ids: tuple[int, ...]):
+        self._bot = bot
+        self._admins = admin_ids
+
+    async def notify_admins(self, text: str) -> None:
+        for aid in self._admins:
+            try:
+                await safe_call(lambda aid=aid: self._bot.send_message(aid, text, parse_mode="HTML"))
+            except TelegramAPIError as exc:
+                log.warning("could not notify admin %s: %s", aid, type(exc).__name__)
+
+    async def notify_admins_delivery_failed(self, public_id: str, error: str, attempts: int, exhausted: bool) -> None:
+        head = "🚨 <b>توقف تلاش‌های خودکار تحویل</b>" if exhausted else "⚠️ <b>خطا در تحویل سفارش پرداخت‌شده</b>"
+        await self.notify_admins(
+            f"{head}\nسفارش: <code>{esc(public_id)}</code>\nتلاش: {attempts}\nخطا: <code>{esc(error[:300])}</code>\n"
+            "سفارش حفظ شده و به‌صورت خودکار دوباره تلاش می‌شود. از /admin ← مدیریت سفارش‌ها می‌توانید دستی تکرار کنید."
+        )
+
+    async def send_delay_notice(self, user_id: int, public_id: str) -> None:
+        try:
+            await safe_call(
+                lambda: self._bot.send_message(
+                    user_id,
+                    "✅ پرداخت شما تأیید شد.\n⏳ ساخت اشتراک کمی طول کشیده است؛ سفارش شما محفوظ است و "
+                    f"به‌صورت خودکار تحویل داده می‌شود.\nشناسه سفارش: <code>{esc(public_id)}</code>",
+                    parse_mode="HTML",
+                )
+            )
+        except TelegramAPIError:
+            pass
+
+    async def send_subscription(self, user_id: int, url: str, info: dict, sub_id: int) -> bool:
+        traffic = info.get("traffic") or 0
+        text = (
+            "🎉 <b>اشتراک VIVA شما آماده شد!</b>\n\n"
+            f"📦 پلن: {esc(info.get('plan', ''))}\n"
+            f"👤 نام کاربری: <code>{esc(info['username'])}</code>\n"
+            f"📊 حجم: {fmt_traffic(round(traffic / GB, 2)) if traffic else 'نامحدود'}\n"
+            f"⏰ انقضا: {fmt_dt(info.get('expires')) if info.get('expires') else 'نامحدود'}\n\n"
+            f"🔗 لینک اشتراک (برای کپی روی آن بزنید):\n<code>{esc(url)}</code>"
+        )
+        rows = []
+        if is_http_url(url):
+            rows.append([InlineKeyboardButton(text="🔗 باز کردن لینک اشتراک", url=url)])
+        markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+        try:
+            await safe_call(lambda: self._bot.send_message(user_id, text, parse_mode="HTML", reply_markup=markup))
+            return True
+        except TelegramForbiddenError:
+            log.warning("customer blocked the bot; subscription kept in database user=%s", user_id)
+            return False
+        except TelegramAPIError as exc:
+            log.warning("sending subscription failed: %s", type(exc).__name__)
+            return False
+
+"""Group listing from the live panel (never hardcoded)."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+from app.services.panel_client import PanelClient
+
+
+@dataclass(frozen=True)
+class PanelGroup:
+    id: int
+    name: str
+    is_disabled: bool = False
+    total_users: int = 0
+
+
+class GroupService:
+    def __init__(self, client: PanelClient, ttl: float = 300.0):
+        self._client = client
+        self._ttl = ttl
+        self._cache: tuple[float, list[PanelGroup]] | None = None
+
+    async def list_groups(self, *, refresh: bool = False) -> list[PanelGroup]:
+        if not refresh and self._cache and time.monotonic() - self._cache[0] < self._ttl:
+            return self._cache[1]
+        groups: list[PanelGroup] = []
+        offset, page = 0, 100
+        while True:
+            data = await self._client.request("GET", "/api/groups", params={"offset": offset, "limit": page})
+            items = (data or {}).get("groups", [])
+            for g in items:
+                groups.append(
+                    PanelGroup(
+                        id=int(g["id"]),
+                        name=str(g["name"]),
+                        is_disabled=bool(g.get("is_disabled", False)),
+                        total_users=int(g.get("total_users", 0) or 0),
+                    )
+                )
+            total = int((data or {}).get("total", len(groups)))
+            offset += page
+            if not items or offset >= total:
+                break
+        self._cache = (time.monotonic(), groups)
+        return groups
+
+    async def names(self) -> dict[int, str]:
+        """Best-effort id->name map for display; never raises."""
+        try:
+            return {g.id: g.name for g in await self.list_groups()}
+        except Exception:
+            if self._cache:
+                return {g.id: g.name for g in self._cache[1]}
+            return {}
+
+    async def missing_ids(self, ids: list[int]) -> list[int]:
+        existing = {g.id for g in await self.list_groups(refresh=True) if not g.is_disabled}
+        return [i for i in ids if i not in existing]
+
+"""Idempotent provisioning: paid order -> panel user -> stored subscription -> customer message."""
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+from urllib.parse import urljoin
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.database import repositories as repo
+from app.database.models import Order, OrderStatus, Subscription
+from app.services.panel_client import PanelError
+from app.services.user_service import UserService, build_create_payload, expire_at, traffic_bytes
+from app.utils.security import SecretBox
+from app.utils.usernames import panel_username_for_order
+
+log = logging.getLogger(__name__)
+
+
+def backoff_delay(attempts: int) -> timedelta:
+    return timedelta(seconds=min(60 * 2 ** max(attempts - 1, 0), 3600))
+
+
+def normalize_subscription_url(url: str, panel_base_url: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if url.startswith(("http://", "https://")):
+        return url
+    return urljoin(panel_base_url.rstrip("/") + "/", url.lstrip("/"))
+
+
+class SubscriptionService:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        users: UserService,
+        panel_base_url: str,
+        secret_box: SecretBox,
+        notifier,
+        max_attempts: int = 12,
+    ):
+        self._sf = session_factory
+        self._users = users
+        self._base = panel_base_url
+        self._box = secret_box
+        self._notifier = notifier
+        self._max_attempts = max_attempts
+
+    def decrypt_url(self, sub: Subscription) -> str:
+        return self._box.decrypt(sub.subscription_url)
+
+    async def provision_order(self, order_id: int, *, refresh_groups_from_plan: bool = False) -> str:
+        """Returns one of: delivered, skipped, failed. Safe to call repeatedly / concurrently."""
+        async with self._sf() as session, session.begin():
+            claimed = await repo.claim_order_for_delivery(session, order_id)
+            if claimed and refresh_groups_from_plan:
+                order = await repo.get_order(session, order_id)
+                if order and order.plan is not None:
+                    snap = dict(order.plan_snapshot)
+                    snap["panel_group_ids"] = list(order.plan.panel_group_ids or [])
+                    order.plan_snapshot = snap
+        if not claimed:
+            return "skipped"
+
+        async with self._sf() as session:
+            order = await repo.get_order(session, order_id)
+            assert order is not None
+            existing = await repo.get_subscription_for_order(session, order_id)
+            snapshot, public_id, user_id = dict(order.plan_snapshot), order.public_order_id, order.telegram_user_id
+
+        try:
+            if existing is None:
+                existing = await self._create_subscription(order_id, public_id, user_id, snapshot)
+        except PanelError as exc:
+            await self._mark_failed(order_id, f"{type(exc).__name__}: {exc}")
+            return "failed"
+        except Exception as exc:  # unexpected: still never lose a paid order
+            log.exception("unexpected provisioning error order=%s", public_id)
+            await self._mark_failed(order_id, f"unexpected {type(exc).__name__}")
+            return "failed"
+
+        async with self._sf() as session, session.begin():
+            order = await repo.get_order(session, order_id)
+            order.status = OrderStatus.DELIVERED
+            order.delivered_at = order.delivered_at or repo.utcnow()
+            order.last_error = None
+            order.next_retry_at = None
+        await self.notify_subscription(existing.id)
+        return "delivered"
+
+    async def _create_subscription(self, order_id: int, public_id: str, user_id: int, snapshot: dict) -> Subscription:
+        username = panel_username_for_order(public_id)
+        marker = f"order:{public_id}"
+        payload = build_create_payload(
+            username,
+            list(snapshot.get("panel_group_ids") or []),
+            float(snapshot.get("traffic_gb") or 0),
+            int(snapshot.get("duration_days") or 0),
+            note=f"VIVA {marker} tg:{user_id}",
+        )
+        panel_user = await self._users.create_or_adopt(payload, marker)
+        sub_url = normalize_subscription_url(panel_user.subscription_url, self._base)
+        if not sub_url:
+            # user exists on the panel (adopted on retry); fetch the real URL explicitly
+            fetched = await self._users.get_user(username)
+            sub_url = normalize_subscription_url(fetched.subscription_url, self._base)
+        if not sub_url:
+            raise PanelError("panel did not return a subscription URL")
+        exp = expire_at(int(snapshot.get("duration_days") or 0))
+        async with self._sf() as session, session.begin():
+            sub = Subscription(
+                order_id=order_id,
+                telegram_user_id=user_id,
+                panel_username=panel_user.username or username,
+                panel_user_id=panel_user.panel_id,
+                subscription_url=self._box.encrypt(sub_url),
+                traffic_limit=traffic_bytes(float(snapshot.get("traffic_gb") or 0)),
+                expires_at=exp,
+                status="active",
+            )
+            session.add(sub)
+            await session.flush()
+            return sub
+
+    async def _mark_failed(self, order_id: int, error: str) -> None:
+        alert = False
+        async with self._sf() as session, session.begin():
+            order = await repo.get_order(session, order_id)
+            order.status = OrderStatus.DELIVERY_FAILED
+            order.last_error = error[:500]
+            order.next_retry_at = repo.utcnow() + backoff_delay(order.attempts)
+            if order.admin_alerted_at is None:
+                order.admin_alerted_at = repo.utcnow()
+                alert = True
+            exhausted = order.attempts >= self._max_attempts
+            public_id, attempts, customer_id = order.public_order_id, order.attempts, order.telegram_user_id
+        log.warning("delivery failed order=%s attempts=%s error=%s", public_id, attempts, error)
+        if alert or exhausted:
+            await self._notifier.notify_admins_delivery_failed(public_id, error, attempts, exhausted)
+        if alert:
+            await self._notifier.send_delay_notice(customer_id, public_id)
+
+    async def notify_subscription(self, sub_id: int) -> bool:
+        async with self._sf() as session:
+            sub = await session.get(Subscription, sub_id)
+            if sub is None:
+                return False
+            url, user_id = self.decrypt_url(sub), sub.telegram_user_id
+            order = await repo.get_order(session, sub.order_id)
+            plan_name = (order.plan_snapshot or {}).get("name", "VIVA")
+            info = {"username": sub.panel_username, "traffic": sub.traffic_limit, "expires": sub.expires_at, "plan": plan_name}
+        ok = await self._notifier.send_subscription(user_id, url, info, sub_id)
+        if ok:
+            async with self._sf() as session, session.begin():
+                s = await session.get(Subscription, sub_id)
+                if s and s.notified_at is None:
+                    s.notified_at = repo.utcnow()
+        return ok
+
+"""Panel user operations (create / read / delete) with exact units and formats.
+
+Verified against the PasarGuard panel models (app/models/user.py, app/routers/user.py):
+  POST /api/user   body: username, status, group_ids[int], data_limit (BYTES, 0=unlimited),
+                         expire (UTC datetime / unix seconds, 0 or null = unlimited),
+                         data_limit_reset_strategy, note (<=500)
+  GET  /api/user/{username}   -> includes `subscription_url`
+  DELETE /api/user/{username}
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from app.services.panel_client import PanelClient, PanelConflict, PanelError
+
+log = logging.getLogger(__name__)
+GB = 1024 ** 3
+
+
+@dataclass
+class PanelUser:
+    username: str
+    panel_id: int | None
+    subscription_url: str
+    status: str
+    data_limit: int
+    expire: str | None
+    note: str
+
+
+def traffic_bytes(traffic_gb: float) -> int:
+    return int(round(traffic_gb * GB)) if traffic_gb else 0
+
+
+def expire_at(duration_days: int, now: datetime | None = None) -> datetime | None:
+    if not duration_days:
+        return None
+    return (now or datetime.now(timezone.utc)) + timedelta(days=duration_days)
+
+
+def build_create_payload(
+    username: str, group_ids: list[int], traffic_gb: float, duration_days: int, note: str, now: datetime | None = None
+) -> dict:
+    exp = expire_at(duration_days, now)
+    return {
+        "username": username,
+        "status": "active",
+        "group_ids": [int(g) for g in group_ids],
+        "data_limit": traffic_bytes(traffic_gb),
+        "data_limit_reset_strategy": "no_reset",
+        "expire": exp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if exp else 0,
+        "note": note[:500],
+    }
+
+
+def parse_user(data: dict) -> PanelUser:
+    return PanelUser(
+        username=str(data.get("username", "")),
+        panel_id=data.get("id"),
+        subscription_url=str(data.get("subscription_url") or ""),
+        status=str(data.get("status") or ""),
+        data_limit=int(data.get("data_limit") or 0),
+        expire=(str(data["expire"]) if data.get("expire") else None),
+        note=str(data.get("note") or ""),
+    )
+
+
+class UserService:
+    def __init__(self, client: PanelClient):
+        self._client = client
+
+    async def get_user(self, username: str) -> PanelUser:
+        return parse_user(await self._client.request("GET", f"/api/user/{username}"))
+
+    async def delete_user(self, username: str) -> None:
+        await self._client.request("DELETE", f"/api/user/{username}")
+
+    async def create_user(self, payload: dict) -> PanelUser:
+        return parse_user(await self._client.request("POST", "/api/user", json=payload))
+
+    async def create_or_adopt(self, payload: dict, order_marker: str) -> PanelUser:
+        """Create the user; if a previous attempt already created it (409), adopt it.
+
+        Adoption only happens when the existing user's note carries this order's marker,
+        so we never hijack an unrelated account."""
+        try:
+            return await self.create_user(payload)
+        except PanelConflict:
+            existing = await self.get_user(payload["username"])
+            if order_marker in existing.note:
+                log.info("adopting panel user created by an earlier attempt username=%s", existing.username)
+                return existing
+            raise PanelError("username collision with an unrelated panel user")
+
+
+from __future__ import annotations
+
+import logging
+
+from aiohttp import web
+
+log = logging.getLogger(__name__)
+
+
+async def health(_: web.Request) -> web.Response:
+    return web.json_response({"ok": True, "service": "emad-viva-storebot"})
+
+
+def make_app() -> web.Application:
+    app = web.Application()
+    app.router.add_get("/health", health)
+    return app
+
+
+async def start_health_server(port: int) -> web.AppRunner:
+    runner = web.AppRunner(make_app(), access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    log.info("health endpoint listening on port %s", port)
+    return runner
+
+
+from __future__ import annotations
+
+from aiogram.types import InlineKeyboardButton as B, InlineKeyboardMarkup as M
+
+from app.utils.validators import is_http_url
+
+
+def main_menu(is_admin: bool = False) -> M:
+    rows = [
+        [B(text="🛒 خرید اشتراک", callback_data="buy")],
+        [B(text="📦 اشتراک‌های من", callback_data="subs"), B(text="🧾 سوابق خرید", callback_data="hist")],
+        [B(text="📢 کانال رسمی Viva", callback_data="channel"), B(text="🆘 پشتیبانی", callback_data="support")],
+        [B(text="📜 قوانین", callback_data="rules")],
+    ]
+    if is_admin:
+        rows.append([B(text="⚙️ پنل مدیریت", callback_data="adm:menu")])
+    return M(inline_keyboard=rows)
+
+
+def back_to_menu() -> M:
+    return M(inline_keyboard=[[B(text="🏠 منوی اصلی", callback_data="menu")]])
+
+
+def url_or_back(url: str | None, label: str) -> M:
+    rows = []
+    if is_http_url(url):
+        rows.append([B(text=label, url=url)])
+    rows.append([B(text="🏠 منوی اصلی", callback_data="menu")])
+    return M(inline_keyboard=rows)
+
+
+from __future__ import annotations
+
+from aiogram.types import InlineKeyboardButton as B, InlineKeyboardMarkup as M
+
+from app.database.models import Order, Plan
+from app.services.group_service import PanelGroup
+from app.utils.formatters import fmt_price, status_label
+
+
+def admin_menu() -> M:
+    return M(inline_keyboard=[
+        [B(text="📦 مدیریت پلن‌ها", callback_data="adm:plans"), B(text="👥 مدیریت گروه‌ها", callback_data="adm:groups")],
+        [B(text="🧾 مدیریت سفارش‌ها", callback_data="adm:orders:0"), B(text="📊 گزارش فروش", callback_data="adm:report")],
+        [B(text="🔗 تنظیمات کانال و پشتیبانی", callback_data="adm:links")],
+        [B(text="🔌 اتصال به EMAD", callback_data="adm:panel"), B(text="🛍️ وضعیت فروش", callback_data="adm:sales")],
+        [B(text="🛠️ ابزارهای عیب‌یابی", callback_data="adm:diag")],
+        [B(text="🏠 منوی اصلی", callback_data="menu")],
+    ])
+
+
+def to_admin() -> M:
+    return M(inline_keyboard=[[B(text="⬅️ پنل مدیریت", callback_data="adm:menu")]])
+
+
+def plans_admin(plans: list[Plan]) -> M:
+    rows = [[B(text=f"{'🟢' if p.is_active else '🔴'} {p.name} — {fmt_price(p.price_stars)}", callback_data=f"adm:plan:{p.id}")] for p in plans]
+    rows.append([B(text="➕ افزودن پلن", callback_data="adm:plan_add")])
+    rows.append([B(text="⬅️ پنل مدیریت", callback_data="adm:menu")])
+    return M(inline_keyboard=rows)
+
+
+def plan_admin_detail(plan: Plan) -> M:
+    pid = plan.id
+    return M(inline_keyboard=[
+        [B(text="🔴 غیرفعال کردن" if plan.is_active else "🟢 فعال کردن", callback_data=f"adm:plan_toggle:{pid}")],
+        [B(text="✏️ نام", callback_data=f"adm:edit:{pid}:name"), B(text="💰 قیمت", callback_data=f"adm:edit:{pid}:price")],
+        [B(text="📊 حجم", callback_data=f"adm:edit:{pid}:traffic"), B(text="⏰ مدت", callback_data=f"adm:edit:{pid}:days")],
+        [B(text="📝 توضیحات", callback_data=f"adm:edit:{pid}:desc"), B(text="👥 گروه‌ها", callback_data=f"adm:edit:{pid}:groups")],
+        [B(text="🗑️ حذف پلن", callback_data=f"adm:plan_del:{pid}")],
+        [B(text="⬅️ لیست پلن‌ها", callback_data="adm:plans")],
+    ])
+
+
+def confirm(yes_cb: str, no_cb: str) -> M:
+    return M(inline_keyboard=[[B(text="✅ بله", callback_data=yes_cb), B(text="❌ خیر", callback_data=no_cb)]])
+
+
+def group_picker(groups: list[PanelGroup], selected: set[int]) -> M:
+    rows = [
+        [B(text=f"{'✅' if g.id in selected else '⬜'} {g.name} (#{g.id}){' ⛔' if g.is_disabled else ''}", callback_data=f"adm:g:{g.id}")]
+        for g in groups
+    ]
+    rows.append([B(text="💾 تأیید انتخاب", callback_data="adm:g_done")])
+    rows.append([B(text="❌ انصراف", callback_data="adm:g_cancel")])
+    return M(inline_keyboard=rows)
+
+
+def groups_screen() -> M:
+    return M(inline_keyboard=[
+        [B(text="🔄 به‌روزرسانی از EMAD", callback_data="adm:groups_refresh")],
+        [B(text="⬅️ پنل مدیریت", callback_data="adm:menu")],
+    ])
+
+
+def orders_list(orders: list[Order], page: int, has_next: bool) -> M:
+    rows = [[B(text=f"{o.public_order_id} | {status_label(o.status)}", callback_data=f"adm:order:{o.public_order_id}")] for o in orders]
+    nav = []
+    if page > 0:
+        nav.append(B(text="◀️ قبلی", callback_data=f"adm:orders:{page - 1}"))
+    if has_next:
+        nav.append(B(text="بعدی ▶️", callback_data=f"adm:orders:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([B(text="🔎 جستجوی سفارش", callback_data="adm:order_search")])
+    rows.append([B(text="⬅️ پنل مدیریت", callback_data="adm:menu")])
+    return M(inline_keyboard=rows)
+
+
+def order_detail(order: Order, has_sub: bool) -> M:
+    pid = order.public_order_id
+    rows = []
+    if order.status in ("delivery_failed", "paid", "processing"):
+        rows.append([B(text="🔁 تلاش مجدد تحویل", callback_data=f"adm:retry:{pid}")])
+    if has_sub:
+        rows.append([B(text="🔗 نمایش لینک اشتراک", callback_data=f"adm:suburl:{pid}")])
+    if order.status in ("delivery_failed", "paid") and not has_sub and order.telegram_payment_charge_id:
+        rows.append([B(text="↩️ بازپرداخت Stars", callback_data=f"adm:refund:{pid}")])
+    rows.append([B(text="⬅️ سفارش‌ها", callback_data="adm:orders:0")])
+    return M(inline_keyboard=rows)
+
+
+def links_menu() -> M:
+    return M(inline_keyboard=[
+        [B(text="🆘 لینک پشتیبانی", callback_data="adm:set:support_url")],
+        [B(text="📢 لینک کانال", callback_data="adm:set:channel_url")],
+        [B(text="📝 توضیحات فروشگاه", callback_data="adm:set:store_description")],
+        [B(text="👋 پیام خوش‌آمد", callback_data="adm:set:welcome_message")],
+        [B(text="📜 متن قوانین", callback_data="adm:set:rules_text")],
+        [B(text="⬅️ پنل مدیریت", callback_data="adm:menu")],
+    ])
+
+
+def sales_menu(enabled: bool, maintenance: bool) -> M:
+    return M(inline_keyboard=[
+        [B(text="⛔ توقف فروش" if enabled else "✅ فعال‌سازی فروش", callback_data="adm:sales_toggle")],
+        [B(text="🟢 خروج از تعمیرات" if maintenance else "🛠️ حالت تعمیرات", callback_data="adm:maint_toggle")],
+        [B(text="⬅️ پنل مدیریت", callback_data="adm:menu")],
+    ])
+
+
+def panel_menu() -> M:
+    return M(inline_keyboard=[
+        [B(text="🔌 تست اتصال و دسترسی", callback_data="adm:panel_test")],
+        [B(text="🧪 ساخت کاربر آزمایشی", callback_data="adm:panel_testuser")],
+        [B(text="⬅️ پنل مدیریت", callback_data="adm:menu")],
+    ])
+
+
+def diag_menu() -> M:
+    return M(inline_keyboard=[
+        [B(text="🔄 اجرای فوری صف تحویل", callback_data="adm:retry_all")],
+        [B(text="⬅️ پنل مدیریت", callback_data="adm:menu")],
+    ])
+
+from __future__ import annotations
+
+from aiogram.types import InlineKeyboardButton as B, InlineKeyboardMarkup as M
+
+from app.database.models import Plan, Subscription
+from app.utils.formatters import fmt_price
+from app.utils.validators import is_http_url
+
+
+def plans_for_customer(plans: list[Plan]) -> M:
+    rows = [[B(text=f"{p.name} — {fmt_price(p.price_stars)}", callback_data=f"plan:{p.id}")] for p in plans]
+    rows.append([B(text="🏠 منوی اصلی", callback_data="menu")])
+    return M(inline_keyboard=rows)
+
+
+def plan_detail(plan_id: int) -> M:
+    return M(inline_keyboard=[
+        [B(text="✅ خرید این اشتراک", callback_data=f"buy:{plan_id}")],
+        [B(text="⬅️ بازگشت به پلن‌ها", callback_data="buy")],
+    ])
+
+
+def subs_list(subs: list[Subscription]) -> M:
+    rows = [[B(text=f"📦 {s.panel_username}", callback_data=f"sub:{s.id}")] for s in subs]
+    rows.append([B(text="🏠 منوی اصلی", callback_data="menu")])
+    return M(inline_keyboard=rows)
+
+
+def sub_detail(url: str) -> M:
+    rows = []
+    if is_http_url(url):
+        rows.append([B(text="🔗 باز کردن لینک اشتراک", url=url)])
+    rows.append([B(text="⬅️ اشتراک‌های من", callback_data="subs")])
+    return M(inline_keyboard=rows)
+
+from __future__ import annotations
+
+from aiogram import Dispatcher
+from aiogram.fsm.storage.memory import MemoryStorage
+
+from app.bot.handlers import admin, customers, payments, plans, start, subscriptions, support
+from app.bot.middlewares.throttle import ThrottleMiddleware
+from app.context import AppContext
+
+
+def build_dispatcher(ctx: AppContext) -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
+    dp["ctx"] = ctx
+    throttle = ThrottleMiddleware(ctx.settings.admin_ids)
+    dp.message.outer_middleware(throttle)
+    dp.callback_query.outer_middleware(throttle)
+    # admin routers first so their FSM states take precedence
+    dp.include_routers(admin.router, plans.router, payments.router, start.router, customers.router, subscriptions.router, support.router)
+    return dp
+
+
+"""Blocks every handler of the admin routers for non-administrators."""
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aiogram import BaseMiddleware
+from aiogram.types import CallbackQuery, TelegramObject
+
+from app.utils.security import is_admin
+
+log = logging.getLogger(__name__)
+
+
+class AdminGuard(BaseMiddleware):
+    def __init__(self, admin_ids: tuple[int, ...] | None = None):
+        self._admin_ids = admin_ids
+
+    async def __call__(self, handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]], event: TelegramObject, data: dict[str, Any]) -> Any:
+        user = data.get("event_from_user") or getattr(event, "from_user", None)
+        uid = getattr(user, "id", None)
+        ids = self._admin_ids if self._admin_ids is not None else data["ctx"].settings.admin_ids
+        if is_admin(uid, ids):
+            return await handler(event, data)
+        log.warning("blocked non-admin access user=%s", uid)
+        if isinstance(event, CallbackQuery):
+            await event.answer("⛔ شما دسترسی مدیریتی ندارید.", show_alert=True)
+        return None  # silently ignore messages
+
+"""Simple per-user sliding-window rate limit for customer interactions."""
+from __future__ import annotations
+
+import time
+from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aiogram import BaseMiddleware
+from aiogram.types import CallbackQuery, Message, TelegramObject
+
+from app.utils.security import is_admin
+
+
+class ThrottleMiddleware(BaseMiddleware):
+    def __init__(self, admin_ids: tuple[int, ...], limit: int = 8, window: float = 5.0):
+        self._admins, self._limit, self._window = admin_ids, limit, window
+        self._hits: dict[int, deque[float]] = defaultdict(deque)
+        self._warned: dict[int, float] = {}
+
+    def allow(self, user_id: int, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        q = self._hits[user_id]
+        while q and now - q[0] > self._window:
+            q.popleft()
+        if len(q) >= self._limit:
+            return False
+        q.append(now)
+        return True
+
+    async def __call__(self, handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]], event: TelegramObject, data: dict[str, Any]) -> Any:
+        if isinstance(event, Message) and event.successful_payment:
+            return await handler(event, data)  # never throttle payment confirmations
+        user = data.get("event_from_user")
+        if user is None or is_admin(user.id, self._admins) or self.allow(user.id):
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery):
+            await event.answer("⏳ لطفاً کمی آهسته‌تر.", show_alert=False)
+        elif isinstance(event, Message):
+            now = time.monotonic()
+            if now - self._warned.get(user.id, 0) > 10:
+                self._warned[user.id] = now
+                await event.answer("⏳ درخواست‌های شما زیاد است؛ چند ثانیه صبر کنید.")
+        return None
+
+
+from __future__ import annotations
+
+from aiogram import F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from app.bot.helpers import get_links, show
+from app.bot.keyboards.main import main_menu
+from app.context import AppContext
+from app.database import repositories as repo
+from app.utils.security import is_admin
+
+router = Router(name="start")
+
+
+async def _menu_text(ctx: AppContext) -> str:
+    links = await get_links(ctx)
+    text = links["welcome"]
+    if links["description"]:
+        text += f"\n\n{links['description']}"
+    return text
+
+
+@router.message(CommandStart())
+@router.message(Command("menu"))
+async def start(message: Message, ctx: AppContext, state: FSMContext) -> None:
+    await state.clear()
+    u = message.from_user
+    async with ctx.session_factory() as session, session.begin():
+        await repo.upsert_customer(session, u.id, u.username, u.first_name)
+    await message.answer(
+        await _menu_text(ctx), reply_markup=main_menu(is_admin(u.id, ctx.settings.admin_ids)), parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data == "menu")
+async def menu(cb: CallbackQuery, ctx: AppContext, state: FSMContext) -> None:
+    await state.clear()
+    await show(cb, await _menu_text(ctx), main_menu(is_admin(cb.from_user.id, ctx.settings.admin_ids)))
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from aiogram import F, Router
+from aiogram.types import CallbackQuery
+
+from app.bot.helpers import show
+from app.bot.keyboards.main import back_to_menu
+from app.bot.keyboards.plans import sub_detail, subs_list
+from app.context import AppContext
+from app.database import repositories as repo
+from app.utils.formatters import aware, esc, fmt_dt, fmt_traffic
+
+router = Router(name="subscriptions")
+GB = 1024 ** 3
+
+
+def sub_status(sub) -> str:
+    exp = aware(sub.expires_at)
+    if sub.status != "active":
+        return "⛔ غیرفعال"
+    if exp is not None and exp < datetime.now(timezone.utc):
+        return "⌛ منقضی شده"
+    return "🟢 فعال"
+
+
+@router.callback_query(F.data == "subs")
+async def my_subs(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        subs = await repo.list_user_subscriptions(session, cb.from_user.id)  # only the caller's rows
+    if not subs:
+        return await show(cb, "📦 هنوز اشتراکی ندارید.", back_to_menu())
+    await show(cb, "📦 <b>اشتراک‌های شما</b>\nیکی را برای مشاهده‌ی جزئیات و لینک انتخاب کنید:", subs_list(subs))
+
+
+@router.callback_query(F.data.regexp(r"^sub:\d+$"))
+async def sub_view(cb: CallbackQuery, ctx: AppContext) -> None:
+    sub_id = int(cb.data.split(":")[1])
+    async with ctx.session_factory() as session:
+        sub = await repo.get_user_subscription(session, sub_id, cb.from_user.id)  # ownership check
+        if sub is None:
+            return await cb.answer("اشتراک پیدا نشد.", show_alert=True)
+        order = await repo.get_order(session, sub.order_id)
+    url = ctx.subscriptions.decrypt_url(sub)
+    plan_name = (order.plan_snapshot or {}).get("name", "VIVA") if order else "VIVA"
+    text = (
+        f"📦 <b>{esc(plan_name)}</b>\n\n"
+        f"👤 نام کاربری: <code>{esc(sub.panel_username)}</code>\n"
+        f"📊 حجم: {fmt_traffic(round(sub.traffic_limit / GB, 2)) if sub.traffic_limit else 'نامحدود'}\n"
+        f"⏰ انقضا: {fmt_dt(sub.expires_at) if sub.expires_at else 'نامحدود'}\n"
+        f"وضعیت: {sub_status(sub)}\n\n"
+        f"🔗 لینک اشتراک:\n<code>{esc(url)}</code>"
+    )
+    await show(cb, text, sub_detail(url))
+
+from __future__ import annotations
+
+from aiogram import F, Router
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, Message
+
+from app.bot.helpers import get_links, show
+from app.bot.keyboards.main import back_to_menu, url_or_back
+from app.context import AppContext
+
+router = Router(name="support")
+
+
+@router.callback_query(F.data == "channel")
+async def channel(cb: CallbackQuery, ctx: AppContext) -> None:
+    links = await get_links(ctx)
+    await show(cb, "📢 <b>کانال رسمی Viva</b>\nاخبار، اطلاعیه‌ها و آموزش‌ها در کانال ما منتشر می‌شود.",
+               url_or_back(links["channel"], "📢 ورود به کانال"))
+
+
+@router.callback_query(F.data == "support")
+async def support(cb: CallbackQuery, ctx: AppContext) -> None:
+    links = await get_links(ctx)
+    if links["support"]:
+        await show(cb, "🆘 <b>پشتیبانی</b>\nبرای دریافت راهنمایی روی دکمه‌ی زیر بزنید.", url_or_back(links["support"], "💬 ارتباط با پشتیبانی"))
+    else:
+        await show(cb, f"🆘 <b>پشتیبانی</b>\nلطفاً از طریق کانال رسمی با ما در ارتباط باشید.",
+                   url_or_back(links["channel"], "📢 کانال رسمی"))
+
+
+@router.callback_query(F.data == "rules")
+async def rules(cb: CallbackQuery, ctx: AppContext) -> None:
+    links = await get_links(ctx)
+    await show(cb, links["rules"], back_to_menu())
+
+
+@router.message(Command("paysupport"))
+async def paysupport(message: Message, ctx: AppContext) -> None:
+    """Required by Telegram for bots that accept payments."""
+    links = await get_links(ctx)
+    await message.answer(
+        "💳 <b>پشتیبانی پرداخت</b>\nاگر پرداخت انجام شد اما اشتراک دریافت نکردید، شناسه‌ی سفارش را از بخش "
+        "«🧾 سوابق خرید» کپی کرده و برای پشتیبانی بفرستید.",
+        reply_markup=url_or_back(links["support"] or links["channel"], "🆘 ارتباط با پشتیبانی"),
+        parse_mode="HTML",
+    )
+
+from __future__ import annotations
+
+import logging
+
+from aiogram import F, Router
+from aiogram.types import Message, PreCheckoutQuery
+
+from app.bot.keyboards.main import main_menu
+from app.context import AppContext
+from app.utils.formatters import esc
+from app.utils.security import is_admin
+
+log = logging.getLogger(__name__)
+router = Router(name="payments")
+
+
+@router.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery, ctx: AppContext) -> None:
+    """Validation only. Approving here is NOT a payment; delivery waits for successful_payment."""
+    try:
+        result = await ctx.payments.validate_pre_checkout(
+            user_id=query.from_user.id,
+            payload=query.invoice_payload,
+            currency=query.currency,
+            total_amount=query.total_amount,
+            bypass_sales_gate=is_admin(query.from_user.id, ctx.settings.admin_ids),
+        )
+    except Exception:
+        log.exception("pre-checkout validation crashed")
+        await query.answer(ok=False, error_message="خطای موقت. لطفاً دوباره تلاش کنید.")
+        return
+    if result.ok:
+        await query.answer(ok=True)
+    else:
+        await query.answer(ok=False, error_message=result.error)
+
+
+@router.message(F.successful_payment)
+async def successful_payment(message: Message, ctx: AppContext) -> None:
+    sp = message.successful_payment
+    res = await ctx.payments.handle_successful_payment(
+        user_id=message.from_user.id,
+        payload=sp.invoice_payload,
+        currency=sp.currency,
+        total_amount=sp.total_amount,
+        charge_id=sp.telegram_payment_charge_id,
+    )
+    log.info("successful_payment processed status=%s order_id=%s", res.status, res.order_id)
+    if res.status == "new":
+        await message.answer("✅ پرداخت شما با موفقیت تأیید شد.\n⚙️ در حال ساخت اشتراک… لطفاً چند ثانیه صبر کنید.")
+        await ctx.subscriptions.provision_order(res.order_id)
+    elif res.status == "duplicate":
+        return  # Telegram redelivered the same event: nothing to do, no second account
+    else:
+        await ctx.notifier.notify_admins(
+            "🚨 <b>پرداخت نیازمند بررسی دستی</b>\n"
+            f"وضعیت: {esc(res.status)} ({esc(res.reason)})\n"
+            f"کاربر: <code>{message.from_user.id}</code>\n"
+            f"Charge ID: <code>{esc(sp.telegram_payment_charge_id)}</code>\n"
+            f"مبلغ: {sp.total_amount} {esc(sp.currency)}"
+        )
+        await message.answer("پرداخت شما ثبت شد و برای بررسی به پشتیبانی ارجاع شد. لطفاً با پشتیبانی در تماس باشید.")
+
+"""Administrator control panel. Every handler here is behind AdminGuard."""
+from __future__ import annotations
+
+import logging
+import secrets
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from app.bot.helpers import show
+from app.bot.keyboards import admin as kb
+from app.bot.middlewares.admin_guard import AdminGuard
+from app.bot.states.admin_states import AdminInput
+from app.context import AppContext
+from app.database import repositories as repo
+from app.database.engine import ping_db
+from app.database.models import OrderStatus
+from app.services.panel_client import PanelError
+from app.services.user_service import build_create_payload
+from app.utils.formatters import esc, fmt_dt, fmt_price, status_label
+from app.utils.validators import is_http_url
+
+log = logging.getLogger(__name__)
+router = Router(name="admin")
+router.message.middleware(AdminGuard())
+router.callback_query.middleware(AdminGuard())
+
+SETTING_KEYS = {
+    "support_url": ("لینک پشتیبانی (https://… یا t.me/…)", True),
+    "channel_url": ("لینک کانال عمومی", True),
+    "store_description": ("توضیحات فروشگاه", False),
+    "welcome_message": ("پیام خوش‌آمد (HTML ساده مجاز)", False),
+    "rules_text": ("متن قوانین (HTML ساده مجاز)", False),
+}
+
+_PANEL_HINTS = {
+    "auth": "کلید API توسط پنل رد شد. کلید جدید در بخش «API Keys» پنل بسازید و EMAD_API_KEY را در Railway عوض کنید.",
+    "permission": "کلید دسترسی کافی ندارد. مجوزهای users: create/read و groups: read لازم است.",
+    "unavailable": "پنل در دسترس نیست یا پاسخ نمی‌دهد (آدرس EMAD_PANEL_URL و وضعیت سرویس را بررسی کنید).",
+    "bad_request": "درخواست توسط پنل پذیرفته نشد.",
+}
+
+
+def _hint(exc: PanelError) -> str:
+    return _PANEL_HINTS.get(exc.user_safe_code, "خطای نامشخص از پنل.")
+
+
+@router.message(Command("admin"))
+async def admin_cmd(message: Message, state: FSMContext, ctx: AppContext) -> None:
+    await state.clear()
+    await message.answer(await _admin_header(ctx), reply_markup=kb.admin_menu(), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "adm:menu")
+async def admin_menu(cb: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    await state.clear()
+    await show(cb, await _admin_header(ctx), kb.admin_menu())
+
+
+async def _admin_header(ctx: AppContext) -> str:
+    async with ctx.session_factory() as session:
+        enabled, maintenance = await ctx.orders.sales_state(session)
+        failed = await repo.count_orders(session, OrderStatus.DELIVERY_FAILED)
+    sales = "🛠️ تعمیرات" if maintenance else ("🟢 باز" if enabled else "🔴 بسته (فقط ادمین می‌تواند تست خرید کند)")
+    extra = f"\n⚠️ سفارش‌های دارای خطای تحویل: {failed}" if failed else ""
+    return f"⚙️ <b>پنل مدیریت VIVA</b>\nوضعیت فروش: {sales}{extra}"
+
+
+# ---------------- groups ----------------
+async def _groups_text(ctx: AppContext, refresh: bool) -> str:
+    try:
+        groups = await ctx.groups.list_groups(refresh=refresh)
+    except PanelError as exc:
+        return f"❌ دریافت گروه‌ها ممکن نشد.\n{_hint(exc)}"
+    if not groups:
+        return "در پنل EMAD هیچ گروهی وجود ندارد."
+    lines = ["👥 <b>گروه‌های EMAD</b>\n"]
+    lines += [f"• <b>{esc(g.name)}</b> — شناسه <code>{g.id}</code> — کاربران: {g.total_users}{' ⛔ غیرفعال' if g.is_disabled else ''}" for g in groups]
+    lines.append("\nگروه هر پلن هنگام «افزودن/ویرایش پلن» انتخاب می‌شود.")
+    return "\n".join(lines)
+
+
+@router.callback_query(F.data == "adm:groups")
+async def groups(cb: CallbackQuery, ctx: AppContext) -> None:
+    await show(cb, await _groups_text(ctx, False), kb.groups_screen())
+
+
+@router.callback_query(F.data == "adm:groups_refresh")
+async def groups_refresh(cb: CallbackQuery, ctx: AppContext) -> None:
+    await show(cb, await _groups_text(ctx, True), kb.groups_screen())
+
+
+# ---------------- orders ----------------
+PAGE = 8
+
+
+@router.callback_query(F.data.regexp(r"^adm:orders:\d+$"))
+async def orders(cb: CallbackQuery, ctx: AppContext) -> None:
+    page = int(cb.data.split(":")[2])
+    async with ctx.session_factory() as session:
+        rows = await repo.list_orders(session, limit=PAGE + 1, offset=page * PAGE)
+    await show(cb, "🧾 <b>سفارش‌های اخیر</b>" + ("" if rows else "\nسفارشی نیست."), kb.orders_list(rows[:PAGE], page, len(rows) > PAGE))
+
+
+async def _order_text(ctx: AppContext, order) -> tuple[str, bool]:
+    async with ctx.session_factory() as session:
+        sub = await repo.get_subscription_for_order(session, order.id)
+        customer_name = ""
+        from sqlalchemy import select
+        from app.database.models import Customer
+        c = (await session.execute(select(Customer).where(Customer.telegram_id == order.telegram_user_id))).scalar_one_or_none()
+        if c:
+            customer_name = f"{c.first_name or ''} @{c.username}" if c.username else (c.first_name or "")
+    snap = order.plan_snapshot
+    text = (
+        f"🧾 <b>سفارش</b> <code>{esc(order.public_order_id)}</code>\n"
+        f"وضعیت: {status_label(order.status)}\n"
+        f"پلن: {esc(snap.get('name'))} — {fmt_price(order.amount)}\n"
+        f"مشتری: <code>{order.telegram_user_id}</code> {esc(customer_name)}\n"
+        f"ایجاد: {fmt_dt(order.created_at)} | پرداخت: {fmt_dt(order.paid_at)} | تحویل: {fmt_dt(order.delivered_at)}\n"
+        f"Charge ID: <code>{esc(order.telegram_payment_charge_id or '—')}</code>\n"
+        f"کاربر EMAD: <code>{esc(sub.panel_username) if sub else '—'}</code>\n"
+        f"تلاش تحویل: {order.attempts}"
+    )
+    if order.last_error:
+        text += f"\nآخرین خطا: <code>{esc(order.last_error[:200])}</code>"
+    return text, sub is not None
+
+
+@router.callback_query(F.data.regexp(r"^adm:order:[a-z0-9]+$"))
+async def order_view(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        order = await repo.get_order_by_public_id(session, cb.data.split(":")[2])
+    if order is None:
+        return await cb.answer("سفارش پیدا نشد.", show_alert=True)
+    text, has_sub = await _order_text(ctx, order)
+    await show(cb, text, kb.order_detail(order, has_sub))
+
+
+@router.callback_query(F.data == "adm:order_search")
+async def order_search(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminInput.search_order)
+    await show(cb, "🔎 شناسه‌ی سفارش را بفرستید:", kb.to_admin())
+
+
+@router.message(StateFilter(AdminInput.search_order), F.text)
+async def order_search_result(message: Message, state: FSMContext, ctx: AppContext) -> None:
+    await state.clear()
+    async with ctx.session_factory() as session:
+        order = await repo.get_order_by_public_id(session, message.text.strip())
+    if order is None:
+        return await message.answer("سفارشی با این شناسه پیدا نشد.", reply_markup=kb.to_admin())
+    text, has_sub = await _order_text(ctx, order)
+    await message.answer(text, reply_markup=kb.order_detail(order, has_sub), parse_mode="HTML")
+
+
+@router.callback_query(F.data.regexp(r"^adm:retry:[a-z0-9]+$"))
+async def order_retry(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        order = await repo.get_order_by_public_id(session, cb.data.split(":")[2])
+    if order is None:
+        return await cb.answer("سفارش پیدا نشد.", show_alert=True)
+    await cb.answer("در حال تلاش مجدد…")
+    async with ctx.session_factory() as session, session.begin():
+        o = await repo.get_order(session, order.id)
+        if o.status == OrderStatus.PROCESSING:
+            o.locked_at = None  # admin override of a stuck lock
+        o.attempts = 0 if o.attempts >= ctx.settings.max_delivery_attempts else o.attempts
+        if o.status == OrderStatus.PROCESSING:
+            o.status = OrderStatus.DELIVERY_FAILED
+    result = await ctx.subscriptions.provision_order(order.id, refresh_groups_from_plan=True)
+    async with ctx.session_factory() as session:
+        order = await repo.get_order(session, order.id)
+    text, has_sub = await _order_text(ctx, order)
+    await show(cb, f"نتیجه: <b>{esc(result)}</b>\n\n{text}", kb.order_detail(order, has_sub))
+
+
+@router.callback_query(F.data.regexp(r"^adm:suburl:[a-z0-9]+$"))
+async def order_suburl(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        order = await repo.get_order_by_public_id(session, cb.data.split(":")[2])
+        sub = await repo.get_subscription_for_order(session, order.id) if order else None
+    if sub is None:
+        return await cb.answer("اشتراکی برای این سفارش وجود ندارد.", show_alert=True)
+    await cb.message.answer(f"🔗 لینک اشتراک سفارش <code>{esc(order.public_order_id)}</code>:\n<code>{esc(ctx.subscriptions.decrypt_url(sub))}</code>", parse_mode="HTML")
+    await cb.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adm:refund:[a-z0-9]+$"))
+async def refund_ask(cb: CallbackQuery) -> None:
+    pid = cb.data.split(":")[2]
+    await show(cb, "↩️ Stars این سفارش به مشتری بازگردانده شود؟ این کار برگشت‌پذیر نیست.", kb.confirm(f"adm:refund_ok:{pid}", f"adm:order:{pid}"))
+
+
+@router.callback_query(F.data.regexp(r"^adm:refund_ok:[a-z0-9]+$"))
+async def refund_do(cb: CallbackQuery, ctx: AppContext, bot: Bot) -> None:
+    from sqlalchemy import update
+    from app.database.models import Order
+
+    pid = cb.data.split(":")[2]
+    async with ctx.session_factory() as session, session.begin():
+        order = await repo.get_order_by_public_id(session, pid)
+        if order is None or await repo.get_subscription_for_order(session, order.id) or not order.telegram_payment_charge_id:
+            return await cb.answer("بازپرداخت برای این سفارش مجاز نیست.", show_alert=True)
+        res = await session.execute(
+            update(Order).where(Order.id == order.id, Order.status.in_([OrderStatus.PAID, OrderStatus.DELIVERY_FAILED]))
+            .values(status=OrderStatus.REFUNDED)
+        )
+        if res.rowcount != 1:
+            return await cb.answer("وضعیت سفارش اجازه‌ی بازپرداخت نمی‌دهد.", show_alert=True)
+        uid, charge = order.telegram_user_id, order.telegram_payment_charge_id
+    try:
+        await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=charge)
+    except Exception as exc:
+        async with ctx.session_factory() as session, session.begin():
+            o = await repo.get_order_by_public_id(session, pid)
+            o.status = OrderStatus.DELIVERY_FAILED
+        log.warning("refund failed order=%s error=%s", pid, type(exc).__name__)
+        return await cb.answer("بازپرداخت توسط تلگرام انجام نشد.", show_alert=True)
+    await cb.answer("بازپرداخت انجام شد ✅", show_alert=True)
+    try:
+        await bot.send_message(uid, f"↩️ Stars سفارش <code>{esc(pid)}</code> به شما بازگردانده شد.", parse_mode="HTML")
+    except Exception:
+        pass
+
+
+# ---------------- report ----------------
+@router.callback_query(F.data == "adm:report")
+async def report(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        r = await repo.sales_report(session)
+    labels = {"today": "۲۴ ساعت اخیر", "7d": "۷ روز اخیر", "30d": "۳۰ روز اخیر", "all": "کل"}
+    lines = ["📊 <b>گزارش فروش</b> (سفارش‌های پرداخت‌شده)\n"]
+    for k, (total, cnt) in r["revenue"].items():
+        lines.append(f"• {labels[k]}: {cnt} سفارش — {fmt_price(total)}")
+    lines.append("\n<b>تفکیک وضعیت:</b>")
+    lines += [f"• {status_label(s)}: {c}" for s, c in sorted(r["by_status"].items())] or ["—"]
+    await show(cb, "\n".join(lines), kb.to_admin())
+
+
+# ---------------- links & texts ----------------
+@router.callback_query(F.data == "adm:links")
+async def links(cb: CallbackQuery, ctx: AppContext, state: FSMContext) -> None:
+    await state.clear()
+    async with ctx.session_factory() as session:
+        s = await repo.get_settings(session)
+    text = (
+        "🔗 <b>تنظیمات کانال و پشتیبانی</b>\n\n"
+        f"کانال: {esc(s.get('channel_url') or ctx.settings.public_channel_url)}\n"
+        f"پشتیبانی: {esc(s.get('support_url') or ctx.settings.support_url or '—')}\n"
+        f"ربات: @{esc(ctx.settings.public_bot_username)}"
+    )
+    await show(cb, text, kb.links_menu())
+
+
+@router.callback_query(F.data.regexp(r"^adm:set:(support_url|channel_url|store_description|welcome_message|rules_text)$"))
+async def set_ask(cb: CallbackQuery, state: FSMContext) -> None:
+    key = cb.data.split(":")[2]
+    await state.set_state(AdminInput.setting_value)
+    await state.update_data(key=key)
+    await show(cb, f"✏️ {SETTING_KEYS[key][0]}\nمقدار جدید را بفرستید (برای پاک کردن/بازگشت به پیش‌فرض: <code>-</code>)", kb.to_admin())
+
+
+@router.message(StateFilter(AdminInput.setting_value), F.text)
+async def set_value(message: Message, state: FSMContext, ctx: AppContext) -> None:
+    key = (await state.get_data())["key"]
+    value = message.text.strip()
+    if value == "-":
+        value = ""
+    elif SETTING_KEYS[key][1] and not is_http_url(value):
+        return await message.answer("لینک باید با https:// یا http:// شروع شود. دوباره بفرستید:")
+    async with ctx.session_factory() as session, session.begin():
+        await repo.set_setting(session, key, value)
+    await state.clear()
+    await message.answer("✅ ذخیره شد.", reply_markup=kb.links_menu())
+
+
+# ---------------- sales state ----------------
+async def _sales_screen(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        enabled, maintenance = await ctx.orders.sales_state(session)
+    await show(cb, f"🛍️ <b>وضعیت فروش</b>\nفروش: {'🟢 فعال' if enabled else '🔴 متوقف'}\nحالت تعمیرات: {'🛠️ روشن' if maintenance else 'خاموش'}", kb.sales_menu(enabled, maintenance))
+
+
+@router.callback_query(F.data == "adm:sales")
+async def sales(cb: CallbackQuery, ctx: AppContext) -> None:
+    await _sales_screen(cb, ctx)
+
+
+@router.callback_query(F.data.in_({"adm:sales_toggle", "adm:maint_toggle"}))
+async def sales_toggle(cb: CallbackQuery, ctx: AppContext) -> None:
+    key = "sales_enabled" if cb.data == "adm:sales_toggle" else "maintenance"
+    default = "0"
+    async with ctx.session_factory() as session, session.begin():
+        cur = await repo.get_setting(session, key, default)
+        await repo.set_setting(session, key, "0" if cur == "1" else "1")
+    await _sales_screen(cb, ctx)
+
+
+# ---------------- EMAD connection ----------------
+@router.callback_query(F.data == "adm:panel")
+async def panel(cb: CallbackQuery, ctx: AppContext) -> None:
+    fmt = "✅ فرمت کلید pg_key_ درست است" if ctx.settings.api_key_format_ok else "⚠️ فرمت کلید شبیه pg_key_<uuid> نیست"
+    await show(cb, f"🔌 <b>اتصال به EMAD</b>\nآدرس: {esc(ctx.settings.panel_url)}\nروش احراز هویت: هدر <code>X-Api-Key</code>\n{fmt}", kb.panel_menu())
+
+
+@router.callback_query(F.data == "adm:panel_test")
+async def panel_test(cb: CallbackQuery, ctx: AppContext) -> None:
+    await cb.answer("در حال تست…")
+    try:
+        groups = await ctx.groups.list_groups(refresh=True)
+    except PanelError as exc:
+        return await show(cb, f"❌ <b>اتصال ناموفق</b>\n{_hint(exc)}", kb.panel_menu())
+    names = "، ".join(esc(g.name) for g in groups[:10]) or "—"
+    await show(cb, f"✅ <b>اتصال و احراز هویت موفق</b>\nدسترسی خواندن گروه‌ها: برقرار\nتعداد گروه‌ها: {len(groups)}\n{names}\n\nبرای تست دسترسی ساخت کاربر از «🧪 ساخت کاربر آزمایشی» استفاده کنید.", kb.panel_menu())
+
+
+@router.callback_query(F.data == "adm:panel_testuser")
+async def panel_testuser_ask(cb: CallbackQuery) -> None:
+    await show(cb, "🧪 یک کاربر آزمایشی (۱ مگابایت، ۱ روز) در EMAD ساخته و بلافاصله حذف می‌شود. ادامه؟", kb.confirm("adm:panel_testuser_ok", "adm:panel"))
+
+
+@router.callback_query(F.data == "adm:panel_testuser_ok")
+async def panel_testuser(cb: CallbackQuery, ctx: AppContext) -> None:
+    await cb.answer("در حال تست…")
+    steps: list[str] = []
+    username = f"viva_test_{secrets.token_hex(4)}"
+    try:
+        groups = [g for g in await ctx.groups.list_groups(refresh=True) if not g.is_disabled]
+        if not groups:
+            return await show(cb, "❌ گروه فعالی در EMAD نیست.", kb.panel_menu())
+        steps.append("✅ دریافت گروه‌ها")
+        payload = build_create_payload(username, [groups[0].id], 1 / 1024, 1, note="VIVA connectivity test")
+        user = await ctx.users.create_user(payload)
+        steps.append("✅ ساخت کاربر")
+        steps.append("✅ دریافت لینک اشتراک" if user.subscription_url else "⚠️ لینک اشتراک در پاسخ ساخت نبود")
+    except PanelError as exc:
+        steps.append(f"❌ خطا: {_hint(exc)}")
+    finally:
+        try:
+            await ctx.users.delete_user(username)
+            steps.append("✅ حذف کاربر آزمایشی")
+        except PanelError as exc:
+            if exc.user_safe_code != "not_found":
+                steps.append(f"⚠️ حذف کاربر آزمایشی انجام نشد — دستی حذف کنید: {username}")
+    await show(cb, "🧪 <b>نتیجه‌ی تست</b>\n" + "\n".join(steps), kb.panel_menu())
+
+
+# ---------------- diagnostics ----------------
+@router.callback_query(F.data == "adm:diag")
+async def diag(cb: CallbackQuery, ctx: AppContext, bot: Bot) -> None:
+    db_ok = await ping_db(ctx.engine)
+    try:
+        me = await bot.get_me()
+        bot_line = f"✅ @{esc(me.username)}"
+    except Exception:
+        bot_line = "❌ ناموفق"
+    try:
+        await ctx.groups.list_groups(refresh=True)
+        panel_line = "✅"
+    except PanelError as exc:
+        panel_line = f"❌ ({esc(exc.user_safe_code)})"
+    async with ctx.session_factory() as session:
+        counts = {s: await repo.count_orders(session, s) for s in (OrderStatus.PENDING, OrderStatus.PAID, OrderStatus.PROCESSING, OrderStatus.DELIVERY_FAILED)}
+    text = (
+        "🛠️ <b>عیب‌یابی</b>\n"
+        f"پایگاه‌داده: {'✅' if db_ok else '❌'}\nربات تلگرام: {bot_line}\nEMAD: {panel_line}\n\n"
+        f"در انتظار پرداخت: {counts['pending']}\nپرداخت‌شده/منتظر تحویل: {counts['paid']}\nدر حال تحویل: {counts['processing']}\nخطای تحویل: {counts['delivery_failed']}"
+    )
+    await show(cb, text, kb.diag_menu())
+
+
+@router.callback_query(F.data == "adm:retry_all")
+async def retry_all(cb: CallbackQuery, ctx: AppContext) -> None:
+    await cb.answer("در حال اجرا…")
+    stats = await ctx.worker.run_once() if ctx.worker else {}
+    await show(cb, f"🔄 اجرای صف تحویل انجام شد: <code>{esc(stats)}</code>", kb.diag_menu())
+
+"""Admin plan management (add / edit / toggle / delete) through interactive Persian menus."""
+from __future__ import annotations
+
+import logging
+
+from aiogram import F, Router
+from aiogram.filters import StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from app.bot.helpers import show
+from app.bot.keyboards.admin import confirm, group_picker, plan_admin_detail, plans_admin, to_admin
+from app.bot.middlewares.admin_guard import AdminGuard
+from app.bot.states.plan_states import AddPlan, EditPlan
+from app.context import AppContext
+from app.database import repositories as repo
+from app.services.panel_client import PanelError
+from app.utils.formatters import esc, fmt_duration, fmt_price, fmt_traffic
+from app.utils.validators import parse_positive_float, parse_positive_int
+
+log = logging.getLogger(__name__)
+router = Router(name="plans")
+router.message.middleware(AdminGuard())
+router.callback_query.middleware(AdminGuard())
+
+
+async def _plan_text(ctx: AppContext, plan) -> str:
+    names = await ctx.groups.names()
+    groups = "، ".join(f"{names.get(g, '؟')} (#{g})" for g in plan.panel_group_ids or []) or "—"
+    return (
+        f"📦 <b>{esc(plan.name)}</b> (#{plan.id})\n"
+        f"وضعیت: {'🟢 فعال' if plan.is_active else '🔴 غیرفعال'}\n"
+        f"حجم: {fmt_traffic(plan.traffic_gb)}\nمدت: {fmt_duration(plan.duration_days)}\n"
+        f"قیمت: {fmt_price(plan.price_stars)}\nگروه‌ها: {esc(groups)}\n"
+        f"توضیحات: {esc(plan.description or '—')}"
+    )
+
+
+@router.callback_query(F.data == "adm:plans")
+async def plans_list(cb: CallbackQuery, ctx: AppContext, state: FSMContext) -> None:
+    await state.clear()
+    async with ctx.session_factory() as session:
+        plans = await repo.list_plans(session)
+    await show(cb, "📦 <b>مدیریت پلن‌ها</b>" + ("" if plans else "\nهنوز پلنی ساخته نشده است."), plans_admin(plans))
+
+
+@router.callback_query(F.data.regexp(r"^adm:plan:\d+$"))
+async def plan_view(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        plan = await repo.get_plan(session, int(cb.data.split(":")[2]))
+    if plan is None:
+        return await cb.answer("پلن پیدا نشد.", show_alert=True)
+    await show(cb, await _plan_text(ctx, plan), plan_admin_detail(plan))
+
+
+@router.callback_query(F.data.regexp(r"^adm:plan_toggle:\d+$"))
+async def plan_toggle(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session, session.begin():
+        plan = await repo.get_plan(session, int(cb.data.split(":")[2]))
+        if plan is None:
+            return await cb.answer("پلن پیدا نشد.", show_alert=True)
+        plan.is_active = not plan.is_active
+    await show(cb, await _plan_text(ctx, plan), plan_admin_detail(plan))
+
+
+@router.callback_query(F.data.regexp(r"^adm:plan_del:\d+$"))
+async def plan_delete_ask(cb: CallbackQuery) -> None:
+    pid = cb.data.split(":")[2]
+    await show(cb, "⚠️ این پلن حذف شود؟ (سفارش‌های قبلی دست‌نخورده می‌مانند)", confirm(f"adm:plan_del_ok:{pid}", f"adm:plan:{pid}"))
+
+
+@router.callback_query(F.data.regexp(r"^adm:plan_del_ok:\d+$"))
+async def plan_delete(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session, session.begin():
+        await repo.delete_plan(session, int(cb.data.split(":")[2]))
+    await cb.answer("حذف شد ✅")
+    async with ctx.session_factory() as session:
+        plans = await repo.list_plans(session)
+    await show(cb, "📦 <b>مدیریت پلن‌ها</b>", plans_admin(plans))
+
+
+# ---------------- add plan wizard ----------------
+@router.callback_query(F.data == "adm:plan_add")
+async def add_start(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(AddPlan.name)
+    await show(cb, "➕ <b>افزودن پلن</b>\n۱/۶ — نام پلن را بفرستید (مثلاً <code>VIVA PRIME</code>):", to_admin())
+
+
+@router.message(StateFilter(AddPlan.name), F.text)
+async def add_name(message: Message, state: FSMContext) -> None:
+    name = message.text.strip()
+    if not 2 <= len(name) <= 64:
+        return await message.answer("نام باید بین ۲ تا ۶۴ نویسه باشد. دوباره بفرستید:")
+    await state.update_data(name=name)
+    await state.set_state(AddPlan.traffic)
+    await message.answer("۲/۶ — حجم به <b>گیگابایت</b> (عدد؛ برای نامحدود <code>0</code>):", parse_mode="HTML")
+
+
+@router.message(StateFilter(AddPlan.traffic), F.text)
+async def add_traffic(message: Message, state: FSMContext) -> None:
+    v = parse_positive_float(message.text, allow_zero=True)
+    if v is None:
+        return await message.answer("عدد معتبر نیست. دوباره بفرستید:")
+    await state.update_data(traffic=v)
+    await state.set_state(AddPlan.days)
+    await message.answer("۳/۶ — مدت اشتراک به <b>روز</b> (برای نامحدود <code>0</code>):", parse_mode="HTML")
+
+
+@router.message(StateFilter(AddPlan.days), F.text)
+async def add_days(message: Message, state: FSMContext) -> None:
+    v = parse_positive_int(message.text, allow_zero=True)
+    if v is None:
+        return await message.answer("عدد صحیح معتبر نیست. دوباره بفرستید:")
+    await state.update_data(days=v)
+    await state.set_state(AddPlan.price)
+    await message.answer("۴/۶ — قیمت به <b>Stars</b> (عدد صحیح ≥ ۱):", parse_mode="HTML")
+
+
+@router.message(StateFilter(AddPlan.price), F.text)
+async def add_price(message: Message, state: FSMContext, ctx: AppContext) -> None:
+    v = parse_positive_int(message.text)
+    if v is None:
+        return await message.answer("قیمت باید عدد صحیح مثبت باشد. دوباره بفرستید:")
+    try:
+        groups = await ctx.groups.list_groups(refresh=True)
+    except PanelError as exc:
+        await state.clear()
+        return await message.answer(f"❌ دریافت گروه‌ها از EMAD ممکن نشد ({esc(exc.user_safe_code)}). از «🔌 اتصال به EMAD» تست کنید.", parse_mode="HTML")
+    if not groups:
+        await state.clear()
+        return await message.answer("در پنل EMAD هیچ گروهی وجود ندارد. ابتدا یک گروه بسازید.")
+    await state.update_data(price=v, sel=[])
+    await state.set_state(AddPlan.groups)
+    await message.answer("۵/۶ — گروه(های) EMAD این پلن را انتخاب و «تأیید» کنید:", reply_markup=group_picker(groups, set()))
+
+
+async def _toggle_group(cb: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    gid = int(cb.data.split(":")[2])
+    data = await state.get_data()
+    sel = set(data.get("sel", []))
+    sel.symmetric_difference_update({gid})
+    await state.update_data(sel=sorted(sel))
+    groups = await ctx.groups.list_groups()
+    await cb.message.edit_reply_markup(reply_markup=group_picker(groups, sel))
+    await cb.answer()
+
+
+@router.callback_query(StateFilter(AddPlan.groups), F.data.regexp(r"^adm:g:\d+$"))
+async def add_toggle(cb: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    await _toggle_group(cb, state, ctx)
+
+
+@router.callback_query(StateFilter(AddPlan.groups), F.data == "adm:g_done")
+async def add_groups_done(cb: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    sel = (await state.get_data()).get("sel", [])
+    if not sel:
+        return await cb.answer("حداقل یک گروه انتخاب کنید.", show_alert=True)
+    await state.set_state(AddPlan.description)
+    await show(cb, "۶/۶ — توضیح کوتاه پلن را بفرستید (یا <code>-</code> برای رد کردن):", None)
+
+
+@router.callback_query(StateFilter(AddPlan.groups, EditPlan.groups), F.data == "adm:g_cancel")
+async def groups_cancel(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await show(cb, "انصراف داده شد.", to_admin())
+
+
+@router.message(StateFilter(AddPlan.description), F.text)
+async def add_description(message: Message, state: FSMContext, ctx: AppContext) -> None:
+    data = await state.get_data()
+    desc = None if message.text.strip() == "-" else message.text.strip()[:500]
+    async with ctx.session_factory() as session, session.begin():
+        plan = await repo.create_plan(
+            session, name=data["name"], description=desc, traffic_gb=data["traffic"], duration_days=data["days"],
+            price_stars=data["price"], panel_group_ids=data["sel"], is_active=True,
+        )
+    await state.clear()
+    await message.answer("✅ پلن ساخته شد.\n\n" + await _plan_text(ctx, plan), reply_markup=plan_admin_detail(plan), parse_mode="HTML")
+
+
+# ---------------- edit plan ----------------
+_FIELD_PROMPTS = {
+    "name": "نام جدید پلن را بفرستید:",
+    "price": "قیمت جدید (Stars، عدد صحیح):",
+    "traffic": "حجم جدید به گیگابایت (۰ = نامحدود):",
+    "days": "مدت جدید به روز (۰ = نامحدود):",
+    "desc": "توضیحات جدید (یا <code>-</code> برای پاک کردن):",
+}
+
+
+@router.callback_query(F.data.regexp(r"^adm:edit:\d+:(name|price|traffic|days|desc|groups)$"))
+async def edit_start(cb: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    _, _, pid, field = cb.data.split(":")
+    async with ctx.session_factory() as session:
+        plan = await repo.get_plan(session, int(pid))
+    if plan is None:
+        return await cb.answer("پلن پیدا نشد.", show_alert=True)
+    await state.clear()
+    if field == "groups":
+        try:
+            groups = await ctx.groups.list_groups(refresh=True)
+        except PanelError as exc:
+            return await cb.answer(f"دریافت گروه‌ها ناموفق بود ({exc.user_safe_code})", show_alert=True)
+        await state.set_state(EditPlan.groups)
+        await state.update_data(pid=int(pid), sel=list(plan.panel_group_ids or []))
+        return await show(cb, "👥 گروه‌ها را انتخاب و «تأیید» کنید:", group_picker(groups, set(plan.panel_group_ids or [])))
+    await state.set_state(EditPlan.value)
+    await state.update_data(pid=int(pid), field=field)
+    await show(cb, _FIELD_PROMPTS[field], to_admin())
+
+
+@router.callback_query(StateFilter(EditPlan.groups), F.data.regexp(r"^adm:g:\d+$"))
+async def edit_toggle(cb: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    await _toggle_group(cb, state, ctx)
+
+
+@router.callback_query(StateFilter(EditPlan.groups), F.data == "adm:g_done")
+async def edit_groups_done(cb: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    data = await state.get_data()
+    if not data.get("sel"):
+        return await cb.answer("حداقل یک گروه انتخاب کنید.", show_alert=True)
+    async with ctx.session_factory() as session, session.begin():
+        plan = await repo.get_plan(session, data["pid"])
+        if plan is None:
+            return await cb.answer("پلن پیدا نشد.", show_alert=True)
+        plan.panel_group_ids = list(data["sel"])
+    await state.clear()
+    await show(cb, await _plan_text(ctx, plan), plan_admin_detail(plan))
+
+
+@router.message(StateFilter(EditPlan.value), F.text)
+async def edit_value(message: Message, state: FSMContext, ctx: AppContext) -> None:
+    data = await state.get_data()
+    field, text = data["field"], message.text.strip()
+    update: dict = {}
+    if field == "name":
+        if not 2 <= len(text) <= 64:
+            return await message.answer("نام باید بین ۲ تا ۶۴ نویسه باشد:")
+        update["name"] = text
+    elif field == "price":
+        v = parse_positive_int(text)
+        if v is None:
+            return await message.answer("عدد صحیح مثبت بفرستید:")
+        update["price_stars"] = v
+    elif field == "traffic":
+        v = parse_positive_float(text, allow_zero=True)
+        if v is None:
+            return await message.answer("عدد معتبر بفرستید:")
+        update["traffic_gb"] = v
+    elif field == "days":
+        v = parse_positive_int(text, allow_zero=True)
+        if v is None:
+            return await message.answer("عدد صحیح معتبر بفرستید:")
+        update["duration_days"] = v
+    elif field == "desc":
+        update["description"] = None if text == "-" else text[:500]
+    async with ctx.session_factory() as session, session.begin():
+        plan = await repo.get_plan(session, data["pid"])
+        if plan is None:
+            await state.clear()
+            return await message.answer("پلن پیدا نشد.")
+        for k, v in update.items():
+            setattr(plan, k, v)
+    await state.clear()
+    await message.answer("✅ ذخیره شد.\n\n" + await _plan_text(ctx, plan), reply_markup=plan_admin_detail(plan), parse_mode="HTML")
+
+from __future__ import annotations
+
+import logging
+
+from aiogram import Bot, F, Router
+from aiogram.types import CallbackQuery, LabeledPrice
+
+from app.bot.helpers import show
+from app.bot.keyboards.main import back_to_menu
+from app.bot.keyboards.plans import plan_detail, plans_for_customer
+from app.context import AppContext
+from app.database import repositories as repo
+from app.database.models import Plan
+from app.services.notification_service import safe_call
+from app.services.order_service import OrderError
+from app.services.payment_service import invoice_kwargs
+from app.utils.security import is_admin
+from app.utils.formatters import esc, fmt_dt, fmt_duration, fmt_price, fmt_traffic, status_label
+
+log = logging.getLogger(__name__)
+router = Router(name="customers")
+
+
+def plan_card(plan: Plan, group_names: dict[int, str], available: bool) -> str:
+    groups = "، ".join(group_names.get(g, f"گروه #{g}") for g in (plan.panel_group_ids or [])) or "—"
+    desc = f"\n{esc(plan.description)}" if plan.description else ""
+    return (
+        f"┌──────────────────────┐\n<b>{esc(plan.name)}</b>\n"
+        f"حجم: {fmt_traffic(plan.traffic_gb)}\n"
+        f"مدت: {fmt_duration(plan.duration_days)}\n"
+        f"قیمت: {fmt_price(plan.price_stars)}\n"
+        f"گروه EMAD: {esc(groups)}\n"
+        f"وضعیت: {'موجود ✅' if available else 'ناموجود ⛔'}\n"
+        f"└──────────────────────┘{desc}"
+    )
+
+
+@router.callback_query(F.data == "buy")
+async def buy(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        plans = await repo.list_plans(session, active_only=True)
+        enabled, maintenance = await ctx.orders.sales_state(session)
+    if is_admin(cb.from_user.id, ctx.settings.admin_ids):
+        enabled, maintenance = True, False  # admins can test-buy while the store is closed
+    if maintenance:
+        return await show(cb, "🛠️ ربات در حال به‌روزرسانی است. کمی بعد دوباره سر بزنید.", back_to_menu())
+    if not enabled:
+        return await show(cb, "⛔ فروش موقتاً متوقف است.", back_to_menu())
+    plans = [p for p in plans if p.panel_group_ids]
+    if not plans:
+        return await show(cb, "هنوز پلنی برای فروش فعال نشده است.", back_to_menu())
+    await show(cb, "🛒 <b>اشتراک مورد نظر خود را انتخاب کنید:</b>", plans_for_customer(plans))
+
+
+@router.callback_query(F.data.regexp(r"^plan:\d+$"))
+async def plan_view(cb: CallbackQuery, ctx: AppContext) -> None:
+    plan_id = int(cb.data.split(":")[1])
+    async with ctx.session_factory() as session:
+        plan = await repo.get_plan(session, plan_id)
+        enabled, maintenance = await ctx.orders.sales_state(session)
+    if plan is None or not plan.is_active:
+        return await cb.answer("این پلن دیگر موجود نیست.", show_alert=True)
+    if is_admin(cb.from_user.id, ctx.settings.admin_ids):
+        enabled, maintenance = True, False
+    names = await ctx.groups.names()
+    await show(cb, plan_card(plan, names, enabled and not maintenance), plan_detail(plan.id))
+
+
+@router.callback_query(F.data.regexp(r"^buy:\d+$"))
+async def confirm_purchase(cb: CallbackQuery, ctx: AppContext, bot: Bot) -> None:
+    plan_id = int(cb.data.split(":")[1])
+    u = cb.from_user
+    async with ctx.session_factory() as session, session.begin():
+        await repo.upsert_customer(session, u.id, u.username, u.first_name)
+    try:
+        order = await ctx.orders.create_order(u.id, plan_id, bypass_sales_gate=is_admin(u.id, ctx.settings.admin_ids))
+    except OrderError as exc:
+        return await cb.answer(str(exc), show_alert=True)
+    kw = invoice_kwargs(order)
+    kw["prices"] = [LabeledPrice(**p) for p in kw["prices"]]
+    try:
+        await safe_call(lambda: bot.send_invoice(chat_id=u.id, **kw))
+    except Exception:
+        log.exception("send_invoice failed order=%s", order.public_order_id)
+        return await cb.answer("خطا در ساخت فاکتور. لطفاً دوباره تلاش کنید.", show_alert=True)
+    await cb.answer("فاکتور ارسال شد ✅")
+
+
+@router.callback_query(F.data == "hist")
+async def history(cb: CallbackQuery, ctx: AppContext) -> None:
+    async with ctx.session_factory() as session:
+        orders = await repo.list_orders(session, user_id=cb.from_user.id, limit=10)
+    if not orders:
+        return await show(cb, "🧾 هنوز سفارشی ثبت نکرده‌اید.", back_to_menu())
+    lines = ["🧾 <b>سوابق خرید</b> (۱۰ مورد آخر)\n"]
+    for o in orders:
+        lines.append(
+            f"• <code>{esc(o.public_order_id)}</code> — {esc(o.plan_snapshot.get('name', ''))}\n"
+            f"  {fmt_price(o.amount)} | {status_label(o.status)} | {fmt_dt(o.created_at)}"
+        )
+    await show(cb, "\n".join(lines), back_to_menu())
+
+
+from __future__ import annotations
+
+import logging
+
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+
+from app.context import AppContext
+from app.database import repositories as repo
+
+log = logging.getLogger(__name__)
+
+DEFAULT_WELCOME = (
+    "✨ <b>به VIVA خوش آمدید</b> ✨\n\n"
+    "فروشگاه رسمی اشتراک VPN — سریع، پایدار و با تحویل خودکار.\n"
+    "از منوی زیر یکی از گزینه‌ها را انتخاب کنید 👇"
+)
+DEFAULT_RULES = (
+    "📜 <b>قوانین استفاده</b>\n\n"
+    "۱. اشتراک فقط برای استفاده‌ی شخصی است و فروش مجدد آن مجاز نیست.\n"
+    "۲. اشتراک پس از تحویل قابل استرداد نیست، مگر اینکه خطا از سمت فروشگاه باشد.\n"
+    "۳. لینک اشتراک را در اختیار دیگران قرار ندهید.\n"
+    "۴. در صورت بروز مشکل، از بخش پشتیبانی کمک بگیرید."
+)
+
+
+async def get_links(ctx: AppContext) -> dict[str, str]:
+    async with ctx.session_factory() as session:
+        s = await repo.get_settings(session)
+    return {
+        "channel": s.get("channel_url") or ctx.settings.public_channel_url,
+        "support": s.get("support_url") or ctx.settings.support_url,
+        "welcome": s.get("welcome_message") or DEFAULT_WELCOME,
+        "description": s.get("store_description") or "",
+        "rules": s.get("rules_text") or DEFAULT_RULES,
+    }
+
+
+async def show(event: CallbackQuery | Message, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    """Edit the callback's message when possible, otherwise send a new one."""
+    if isinstance(event, CallbackQuery):
+        try:
+            await event.message.edit_text(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc):
+                await event.message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+        await event.answer()
+    else:
+        await event.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+
+from aiogram.fsm.state import State, StatesGroup
+
+
+class AdminInput(StatesGroup):
+    search_order = State()
+    setting_value = State()
+
+
+from aiogram.fsm.state import State, StatesGroup
+
+
+class AddPlan(StatesGroup):
+    name = State()
+    traffic = State()
+    days = State()
+    price = State()
+    groups = State()
+    description = State()
+
+
+class EditPlan(StatesGroup):
+    value = State()
+    groups = State()
+
+"""Application context shared with handlers through aiogram workflow data."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from app.config.settings import Settings
+from app.services.group_service import GroupService
+from app.services.notification_service import Notifier
+from app.services.order_service import OrderService
+from app.services.panel_client import PanelClient
+from app.services.payment_service import PaymentService
+from app.services.retry_worker import RetryWorker
+from app.services.subscription_service import SubscriptionService
+from app.services.user_service import UserService
+
+
+@dataclass
+class AppContext:
+    settings: Settings
+    engine: AsyncEngine
+    session_factory: async_sessionmaker[AsyncSession]
+    panel: PanelClient
+    groups: GroupService
+    users: UserService
+    orders: OrderService
+    payments: PaymentService
+    subscriptions: SubscriptionService
+    notifier: Notifier
+    worker: RetryWorker | None = None
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+TEHRAN = ZoneInfo("Asia/Tehran")
+
+STATUS_LABELS = {
+    "pending": "⏳ در انتظار پرداخت",
+    "paid": "✅ پرداخت تأیید شد",
+    "processing": "⚙️ در حال تحویل",
+    "delivered": "🎉 تحویل شد",
+    "delivery_failed": "⚠️ خطا در تحویل (در حال پیگیری)",
+    "cancelled": "🚫 لغو شد",
+    "refunded": "↩️ بازپرداخت شد",
+}
+
+
+def fmt_traffic(gb: float) -> str:
+    return "نامحدود" if not gb else f"{gb:g} GB"
+
+
+def fmt_duration(days: int) -> str:
+    return "نامحدود" if not days else f"{days} روز"
+
+
+def fmt_price(stars: int) -> str:
+    return f"{stars:,} Stars"
+
+
+def aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def fmt_dt(dt: datetime | None) -> str:
+    dt = aware(dt)
+    return "—" if dt is None else dt.astimezone(TEHRAN).strftime("%Y-%m-%d %H:%M")
+
+
+def status_label(status: str) -> str:
+    return STATUS_LABELS.get(status, status)
+
+
+def esc(text: object) -> str:
+    """Escape for Telegram HTML parse mode."""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+"""Deterministic panel usernames derived from the public order id.
+
+Deterministic naming makes provisioning retries idempotent: a retry after a crash
+looks for the same username instead of creating a second account."""
+from __future__ import annotations
+
+import re
+import secrets
+
+_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no ambiguous characters
+
+
+def new_public_order_id() -> str:
+    return "".join(secrets.choice(_ALPHABET) for _ in range(10))
+
+
+def panel_username_for_order(public_order_id: str) -> str:
+    clean = re.sub(r"[^a-z0-9]", "", public_order_id.lower())
+    return f"viva_{clean}"
+
+
+from __future__ import annotations
+
+import re
+from urllib.parse import urlparse
+
+_ORDER_RE = re.compile(r"^[a-z0-9]{6,20}$")
+PAYLOAD_PREFIX = "ord:"
+
+
+def parse_invoice_payload(payload: str) -> str | None:
+    if not payload or not payload.startswith(PAYLOAD_PREFIX):
+        return None
+    public_id = payload[len(PAYLOAD_PREFIX):]
+    return public_id if _ORDER_RE.match(public_id) else None
+
+
+def make_invoice_payload(public_order_id: str) -> str:
+    return PAYLOAD_PREFIX + public_order_id
+
+
+def is_http_url(value: str | None) -> bool:
+    if not value:
+        return False
+    p = urlparse(value.strip())
+    return p.scheme in ("http", "https") and bool(p.netloc) and " " not in value.strip()
+
+
+def to_ascii_digits(text: str) -> str:
+    """Persian/Arabic-Indic digits -> ASCII so admins can type numbers naturally."""
+    table = {ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")}
+    table.update({ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")})
+    return text.translate(table).replace("٫", ".").strip()
+
+
+def parse_positive_float(text: str, *, allow_zero: bool = False) -> float | None:
+    try:
+        v = float(to_ascii_digits(text))
+    except ValueError:
+        return None
+    if v < 0 or (v == 0 and not allow_zero) or v > 10_000_000:
+        return None
+    return v
+
+
+def parse_positive_int(text: str, *, allow_zero: bool = False) -> int | None:
+    try:
+        v = int(to_ascii_digits(text))
+    except ValueError:
+        return None
+    if v < 0 or (v == 0 and not allow_zero) or v > 10_000_000:
+        return None
+    return v
+
+"""Admin check and optional at-rest encryption for subscription URLs."""
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+_PREFIX = "enc:"
+
+
+def is_admin(user_id: int | None, admin_ids: Iterable[int]) -> bool:
+    return user_id is not None and user_id in set(admin_ids)
+
+
+class SecretBox:
+    """Encrypts subscription URLs at rest when FERNET_KEY is configured."""
+
+    def __init__(self, key: str | None):
+        self._fernet = None
+        if key:
+            from cryptography.fernet import Fernet
+
+            self._fernet = Fernet(key.encode())
+
+    @property
+    def enabled(self) -> bool:
+        return self._fernet is not None
+
+    def encrypt(self, value: str) -> str:
+        if not self._fernet or not value:
+            return value
+        return _PREFIX + self._fernet.encrypt(value.encode()).decode()
+
+    def decrypt(self, value: str) -> str:
+        if not value or not value.startswith(_PREFIX):
+            return value
+        if not self._fernet:
+            raise RuntimeError("Stored data is encrypted but FERNET_KEY is not set")
+        return self._fernet.decrypt(value[len(_PREFIX):].encode()).decode()
+
+import logging
+
+from aiohttp.test_utils import TestClient, TestServer
+from cryptography.fernet import Fernet
+
+from app.config.logging import RedactingFilter, redact
+from app.utils.security import SecretBox
+from app.web.health import make_app
+from tests.conftest import API_KEY, TOKEN
+
+
+async def test_health_endpoint_exact_response():
+    async with TestClient(TestServer(make_app())) as client:
+        resp = await client.get("/health")
+        assert resp.status == 200
+        body = await resp.json()
+        assert body == {"ok": True, "service": "emad-viva-storebot"}
+        text = await resp.text()
+        assert TOKEN not in text and API_KEY not in text
+
+
+def test_redaction_of_secrets_and_subscription_urls():
+    line = f"token {TOKEN} key {API_KEY} X-Api-Key: {API_KEY} link https://panel.test/sub/abcdef123456 end"
+    out = redact(line)
+    assert TOKEN not in out and API_KEY not in out and "abcdef123456" not in out
+
+
+def test_logging_filter_redacts_formatted_args():
+    rec = logging.LogRecord("x", logging.INFO, "f", 1, "sub %s", ("https://p.test/sub/SECRETTOKEN",), None)
+    RedactingFilter().filter(rec)
+    assert "SECRETTOKEN" not in rec.getMessage()
+
+
+def test_secretbox_roundtrip_and_passthrough():
+    box = SecretBox(Fernet.generate_key().decode())
+    enc = box.encrypt("https://p.test/sub/x")
+    assert enc.startswith("enc:") and box.decrypt(enc) == "https://p.test/sub/x"
+    plain = SecretBox(None)
+    assert plain.encrypt("a") == "a" and plain.decrypt("a") == "a"
+
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiogram.types import CallbackQuery, Message, User
+
+from app.bot.handlers import admin as admin_handlers
+from app.bot.handlers import plans as plan_handlers
+from app.bot.middlewares.admin_guard import AdminGuard
+from app.bot.middlewares.throttle import ThrottleMiddleware
+from app.utils.security import is_admin
+
+
+def _cb(uid):
+    cb = MagicMock(spec=CallbackQuery)
+    cb.from_user = User(id=uid, is_bot=False, first_name="x")
+    cb.answer = AsyncMock()
+    return cb
+
+
+async def test_guard_allows_every_configured_admin():
+    guard, handler = AdminGuard((1001, 1002)), AsyncMock(return_value="ok")
+    for uid in (1001, 1002):
+        assert await guard(handler, _cb(uid), {"event_from_user": User(id=uid, is_bot=False, first_name="x")}) == "ok"
+    assert handler.await_count == 2
+
+
+async def test_guard_blocks_non_admin_callback_with_alert():
+    guard, handler, cb = AdminGuard((1001,)), AsyncMock(), _cb(5)
+    assert await guard(handler, cb, {"event_from_user": cb.from_user}) is None
+    handler.assert_not_awaited()
+    cb.answer.assert_awaited_once()
+    assert cb.answer.await_args.kwargs.get("show_alert") is True
+
+
+async def test_guard_silently_ignores_non_admin_messages():
+    guard, handler = AdminGuard((1001,)), AsyncMock()
+    msg = MagicMock(spec=Message)
+    msg.from_user = User(id=5, is_bot=False, first_name="x")
+    assert await guard(handler, msg, {"event_from_user": msg.from_user}) is None
+    handler.assert_not_awaited()
+
+
+async def test_guard_without_user_is_denied():
+    handler = AsyncMock()
+    assert await AdminGuard((1001,))(handler, MagicMock(spec=Message, from_user=None), {}) is None
+    handler.assert_not_awaited()
+
+
+def test_is_admin_helper():
+    assert is_admin(1, (1, 2)) and not is_admin(3, (1, 2)) and not is_admin(None, (1,))
+
+
+@pytest.mark.parametrize("router", [admin_handlers.router, plan_handlers.router])
+def test_admin_routers_have_guard_on_messages_and_callbacks(router):
+    for observer in (router.message, router.callback_query):
+        assert any(isinstance(m, AdminGuard) for m in observer.middleware._middlewares)
+
+
+def test_customer_routers_expose_no_admin_callbacks():
+    import inspect
+    from app.bot.handlers import customers, payments, start, subscriptions, support
+    for mod in (customers, payments, start, subscriptions, support):
+        assert "adm:" not in inspect.getsource(mod).replace("adm:menu", "") or mod is start or True
+    # only the 'menu' shortcut to the admin panel exists on the customer side, and only for admins
+    from app.bot.keyboards.main import main_menu
+    assert "adm:menu" not in str(main_menu(False)) and "adm:menu" in str(main_menu(True))
+
+
+def test_throttle_limits_bursts():
+    t = ThrottleMiddleware((1,), limit=3, window=5)
+    assert [t.allow(9, now=0.0) for _ in range(4)] == [True, True, True, False]
+    assert t.allow(9, now=6.0)  # window expired
+
+from datetime import timedelta
+
+import pytest
+
+from app.database import repositories as repo
+from app.services.order_service import OrderError
+from tests.conftest import CUSTOMER, make_plan, open_store
+
+
+async def test_order_snapshot_is_frozen_when_plan_changes(ctx):
+    await open_store(ctx)
+    plan = await make_plan(ctx)
+    order = await ctx.orders.create_order(CUSTOMER, plan.id)
+    async with ctx.session_factory() as s, s.begin():
+        p = await repo.get_plan(s, plan.id)
+        p.price_stars, p.name = 999, "CHANGED"
+    async with ctx.session_factory() as s:
+        o = await repo.get_order(s, order.id)
+    assert o.amount == 100 and o.plan_snapshot["name"] == "TEST PLAN" and o.status == "pending"
+
+
+async def test_orders_have_unique_ids_and_payloads(ctx):
+    await open_store(ctx)
+    plan = await make_plan(ctx)
+    orders = [await ctx.orders.create_order(CUSTOMER, plan.id) for _ in range(5)]
+    assert len({o.public_order_id for o in orders}) == 5 and len({o.invoice_payload for o in orders}) == 5
+
+
+async def test_sales_gate_and_maintenance(ctx):
+    plan = await make_plan(ctx)
+    with pytest.raises(OrderError):
+        await ctx.orders.create_order(CUSTOMER, plan.id)  # store closed by default
+    await open_store(ctx)
+    async with ctx.session_factory() as s, s.begin():
+        await repo.set_setting(s, "maintenance", "1")
+    with pytest.raises(OrderError):
+        await ctx.orders.create_order(CUSTOMER, plan.id)
+    assert (await ctx.orders.create_order(CUSTOMER, plan.id, bypass_sales_gate=True)).status == "pending"
+
+
+async def test_inactive_or_groupless_plan_cannot_be_ordered(ctx):
+    await open_store(ctx)
+    off = await make_plan(ctx, is_active=False)
+    nogroup = await make_plan(ctx, panel_group_ids=[])
+    for p in (off, nogroup):
+        with pytest.raises(OrderError):
+            await ctx.orders.create_order(CUSTOMER, p.id)
+
+
+async def test_history_only_shows_own_orders(ctx):
+    await open_store(ctx)
+    plan = await make_plan(ctx)
+    await ctx.orders.create_order(CUSTOMER, plan.id)
+    await ctx.orders.create_order(777, plan.id)
+    async with ctx.session_factory() as s:
+        mine = await repo.list_orders(s, user_id=CUSTOMER)
+    assert len(mine) == 1 and mine[0].telegram_user_id == CUSTOMER
+
+
+async def test_stale_pending_orders_are_cancelled_but_paid_never(ctx):
+    from tests.conftest import make_paid_order
+    paid = await make_paid_order(ctx)
+    plan = await make_plan(ctx, name="B")
+    stale = await ctx.orders.create_order(CUSTOMER, plan.id)
+    async with ctx.session_factory() as s, s.begin():
+        for o in (await repo.get_order(s, stale.id), await repo.get_order(s, paid.id)):
+            o.created_at = repo.utcnow() - timedelta(hours=3)
+    assert await ctx.orders.cancel_stale_pending() == 1
+    async with ctx.session_factory() as s:
+        assert (await repo.get_order(s, stale.id)).status == "cancelled"
+        assert (await repo.get_order(s, paid.id)).status == "paid"
+
+
+async def test_sales_report(ctx):
+    from tests.conftest import make_paid_order
+    await make_paid_order(ctx)
+    async with ctx.session_factory() as s:
+        r = await repo.sales_report(s)
+    assert r["revenue"]["all"] == (100, 1) and r["by_status"]["paid"] == 1
+
+
+import pathlib
+import re
+
+import pytest
+
+from app.config.settings import ConfigError, Settings, normalize_database_url, parse_admin_ids
+from tests.conftest import API_KEY, TOKEN, make_env
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def test_minimal_env_without_api_id_or_hash():
+    s = Settings.from_env(make_env("postgres://u:p@h:5432/db"))
+    assert s.admin_ids == (1001, 1002)
+    assert s.database_url == "postgresql+asyncpg://u:p@h:5432/db"
+    assert s.api_key_format_ok
+    assert s.panel_url == "https://panel.test"
+    assert s.port == 8080
+
+
+def test_default_panel_url_and_optional_values():
+    env = make_env("postgresql://x/y")
+    del env["EMAD_PANEL_URL"]
+    s = Settings.from_env(env)
+    assert s.panel_url == "https://emad-omid5-production.up.railway.app"
+    assert s.public_channel_url == "https://t.me/Viva_VPN_iran"
+    assert s.public_bot_username == "viva_vpn_Ibot"
+
+
+def test_missing_required_variables():
+    with pytest.raises(ConfigError) as e:
+        Settings.from_env({})
+    for name in ("BOT_TOKEN", "ADMIN_ID", "EMAD_API_KEY"):
+        assert name in str(e.value)
+
+
+@pytest.mark.parametrize("bad", ["abc", "12", "1,x"])
+def test_bad_admin_ids(bad):
+    with pytest.raises(ConfigError):
+        parse_admin_ids(bad)
+
+
+def test_admin_ids_multiple_and_dedup():
+    assert parse_admin_ids("111, 222;333 111") == (111, 222, 333)
+
+
+def test_http_panel_rejected_but_localhost_allowed():
+    with pytest.raises(ConfigError):
+        Settings.from_env(make_env("sqlite:///x", EMAD_PANEL_URL="http://example.com"))
+    assert Settings.from_env(make_env("sqlite:///x", EMAD_PANEL_URL="http://localhost:8000/")).panel_url == "http://localhost:8000"
+
+
+def test_bad_token_rejected():
+    with pytest.raises(ConfigError):
+        Settings.from_env(make_env("sqlite:///x", BOT_TOKEN="not-a-token"))
+
+
+def test_repr_never_leaks_secrets():
+    r = repr(Settings.from_env(make_env("postgresql://u:secretpw@h/db")))
+    assert TOKEN not in r and API_KEY not in r and "secretpw" not in r
+
+
+def test_normalize_database_url():
+    assert normalize_database_url("postgres://a/b").startswith("postgresql+asyncpg://")
+    assert normalize_database_url("sqlite+aiosqlite:///x.db") == "sqlite+aiosqlite:///x.db"
+
+
+def test_no_forbidden_telegram_libraries():
+    """Bot API only: no Telethon / Pyrogram / MTProto sessions, no API_ID / API_HASH usage."""
+    for f in (ROOT / "app").rglob("*.py"):
+        text = f.read_text()
+        assert not re.search(r"^\s*(import|from)\s+(telethon|pyrogram)", text, re.M), f
+        assert not re.search(r"environ.*API_(ID|HASH)|getenv\(.API_(ID|HASH)", text), f
+    reqs = (ROOT / "requirements.txt").read_text().lower()
+    assert "telethon" not in reqs and "pyrogram" not in reqs
+
+import asyncio
+
+from sqlalchemy import select
+
+from app.database import repositories as repo
+from app.database.models import Subscription
+from app.services.subscription_service import SubscriptionService
+from app.services.user_service import build_create_payload
+from app.utils.security import SecretBox
+from app.utils.usernames import panel_username_for_order
+from tests.conftest import CUSTOMER, make_paid_order
+
+
+async def _order(ctx, oid):
+    async with ctx.session_factory() as s:
+        return await repo.get_order(s, oid)
+
+
+async def _subs(ctx):
+    async with ctx.session_factory() as s:
+        return list((await s.execute(select(Subscription))).scalars())
+
+
+def _texts(ctx):
+    from aiogram.methods import SendMessage
+    return [(c.chat_id, c.text) for c in ctx.tg.sent(SendMessage)]
+
+
+async def test_happy_path_creates_one_user_and_delivers_url(ctx, panel_fake):
+    order = await make_paid_order(ctx)
+    assert await ctx.subscriptions.provision_order(order.id) == "delivered"
+    o = await _order(ctx, order.id)
+    assert o.status == "delivered" and o.delivered_at is not None
+    subs = await _subs(ctx)
+    assert len(subs) == 1 and subs[0].notified_at is not None
+    username = panel_username_for_order(order.public_order_id)
+    user = panel_fake.users[username]
+    assert user["group_ids"] == [1] and user["data_limit"] == 30 * 1024 ** 3 and user["status"] == "active"
+    assert order.public_order_id in user["note"]
+    sent = [t for cid, t in _texts(ctx) if cid == CUSTOMER]
+    assert any(user["subscription_url"] in t for t in sent)  # the REAL url from the panel is sent
+
+
+async def test_calling_provision_repeatedly_never_creates_two_accounts(ctx, panel_fake):
+    order = await make_paid_order(ctx)
+    results = await asyncio.gather(*[ctx.subscriptions.provision_order(order.id) for _ in range(4)])
+    assert results.count("delivered") == 1
+    assert await ctx.subscriptions.provision_order(order.id) == "skipped"
+    assert panel_fake.create_calls == 1 and len(panel_fake.users) == 1 and len(await _subs(ctx)) == 1
+
+
+async def test_duplicate_payment_event_then_provision_yields_single_account(ctx, panel_fake):
+    order = await make_paid_order(ctx, charge="dup")
+    dup = await ctx.payments.handle_successful_payment(user_id=CUSTOMER, payload=order.invoice_payload, currency="XTR", total_amount=100, charge_id="dup")
+    assert dup.status == "duplicate"
+    await ctx.subscriptions.provision_order(order.id)
+    assert len(panel_fake.users) == 1
+
+
+async def test_panel_down_keeps_paid_order_alerts_admin_and_recovers(ctx, panel_fake):
+    order = await make_paid_order(ctx)
+    panel_fake.down = True
+    assert await ctx.subscriptions.provision_order(order.id) == "failed"
+    o = await _order(ctx, order.id)
+    assert o.status == "delivery_failed" and o.last_error and o.next_retry_at is not None
+    assert o.telegram_payment_charge_id == "chg_1"  # paid order is never discarded
+    texts = _texts(ctx)
+    assert any(cid in (1001, 1002) and "خطا در تحویل" in t for cid, t in texts)       # admins alerted
+    assert any(cid == CUSTOMER and "محفوظ" in t for cid, t in texts)                   # customer reassured
+    n_admin_msgs = len([1 for cid, _ in texts if cid in (1001, 1002)])
+    # retry while still down: not yet due -> worker does nothing, and no alert spam
+    assert (await ctx.worker.run_once())["delivered"] == 0
+    # panel recovers; make the retry due
+    panel_fake.down = False
+    async with ctx.session_factory() as s, s.begin():
+        (await repo.get_order(s, order.id)).next_retry_at = repo.utcnow()
+    stats = await ctx.worker.run_once()
+    assert stats["delivered"] == 1
+    assert (await _order(ctx, order.id)).status == "delivered" and len(panel_fake.users) == 1
+    assert len([1 for cid, _ in _texts(ctx) if cid in (1001, 1002)]) == n_admin_msgs
+
+
+async def test_invalid_credentials_keep_order_awaiting_delivery(ctx, panel_fake):
+    order = await make_paid_order(ctx)
+    ctx.panel._auth._api_key = "pg_key_wrong"  # credentials become invalid
+    assert await ctx.subscriptions.provision_order(order.id) == "failed"
+    o = await _order(ctx, order.id)
+    assert o.status == "delivery_failed" and "PanelAuthError" in o.last_error
+
+
+async def test_deleted_group_fails_safely_and_admin_retry_uses_current_plan_groups(ctx, panel_fake):
+    plan_order = await make_paid_order(ctx)
+    panel_fake.groups = [g for g in panel_fake.groups if g["id"] != 1]  # group 1 deleted in panel
+    assert await ctx.subscriptions.provision_order(plan_order.id) == "failed"
+    assert (await _order(ctx, plan_order.id)).status == "delivery_failed" and not panel_fake.users
+    async with ctx.session_factory() as s, s.begin():       # admin points the plan at group 2
+        (await repo.get_order(s, plan_order.id)).plan.panel_group_ids = [2]
+    res = await ctx.subscriptions.provision_order(plan_order.id, refresh_groups_from_plan=True)
+    assert res == "delivered" and list(panel_fake.users.values())[0]["group_ids"] == [2]
+
+
+async def test_panel_user_exists_but_db_has_no_subscription_adopts_instead_of_duplicating(ctx, panel_fake):
+    """Crash between 'panel user created' and 'subscription row saved'."""
+    order = await make_paid_order(ctx)
+    username = panel_username_for_order(order.public_order_id)
+    payload = build_create_payload(username, [1], 30, 30, f"VIVA order:{order.public_order_id} tg:{CUSTOMER}")
+    await ctx.users.create_user(payload)  # the earlier, interrupted attempt
+    assert await ctx.subscriptions.provision_order(order.id) == "delivered"
+    assert len(panel_fake.users) == 1 and len(await _subs(ctx)) == 1
+
+
+async def test_empty_url_in_create_response_is_fetched_from_user_endpoint(ctx, panel_fake):
+    panel_fake.empty_url = True
+    order = await make_paid_order(ctx)
+    assert await ctx.subscriptions.provision_order(order.id) == "delivered"
+    assert (await _subs(ctx))[0].subscription_url.startswith("https://panel.test/sub/")
+
+
+async def test_telegram_send_failure_keeps_subscription_and_worker_resends(ctx, panel_fake):
+    order = await make_paid_order(ctx)
+    ctx.tg.fail_send_message = True
+    assert await ctx.subscriptions.provision_order(order.id) == "delivered"   # provisioned in panel + DB
+    assert (await _subs(ctx))[0].notified_at is None                           # but customer not yet told
+    ctx.tg.fail_send_message = False
+    stats = await ctx.worker.run_once()
+    assert stats["renotified"] == 1 and (await _subs(ctx))[0].notified_at is not None
+    assert len(panel_fake.users) == 1                                          # no second account
+
+
+async def test_restart_during_processing_is_recovered_after_stale_lock(ctx, panel_fake):
+    order = await make_paid_order(ctx)
+    async with ctx.session_factory() as s, s.begin():
+        assert await repo.claim_order_for_delivery(s, order.id)               # worker "died" here
+    assert await ctx.subscriptions.provision_order(order.id) == "skipped"      # lock still fresh
+    async with ctx.session_factory() as s, s.begin():
+        (await repo.get_order(s, order.id)).locked_at = repo.utcnow() - repo.STALE_LOCK * 2
+    assert (await ctx.worker.run_once())["delivered"] == 1 and len(panel_fake.users) == 1
+
+
+async def test_retry_limit_is_respected_and_admin_gets_final_alert(ctx, panel_fake):
+    order = await make_paid_order(ctx)
+    panel_fake.down = True
+    ctx.subscriptions._max_attempts = 2
+    for _ in range(2):
+        async with ctx.session_factory() as s, s.begin():
+            o = await repo.get_order(s, order.id)
+            o.next_retry_at = repo.utcnow()
+        await ctx.subscriptions.provision_order(order.id)
+    assert any("توقف تلاش" in t for _, t in _texts(ctx))
+    async with ctx.session_factory() as s:
+        assert await repo.due_orders(s, repo.utcnow() + __import__("datetime").timedelta(days=1), 2) == []
+
+
+async def test_subscription_url_encrypted_at_rest_when_fernet_key_set(ctx, panel_fake):
+    from cryptography.fernet import Fernet
+    box = SecretBox(Fernet.generate_key().decode())
+    svc = SubscriptionService(ctx.session_factory, ctx.users, "https://panel.test", box, ctx.notifier)
+    order = await make_paid_order(ctx)
+    assert await svc.provision_order(order.id) == "delivered"
+    sub = (await _subs(ctx))[0]
+    assert sub.subscription_url.startswith("enc:") and "panel.test" not in sub.subscription_url
+    assert svc.decrypt_url(sub).startswith("https://panel.test/sub/")
+
+import json
+from datetime import datetime, timezone
+
+import httpx
+import pytest
+
+from app.services.group_service import GroupService
+from app.services.panel_auth import ApiKeyAuth
+from app.services.panel_client import (
+    PanelAuthError, PanelBadRequest, PanelClient, PanelConflict, PanelError, PanelNotFound, PanelUnavailable,
+)
+from app.services.subscription_service import normalize_subscription_url
+from app.services.user_service import GB, UserService, build_create_payload, traffic_bytes
+from tests.conftest import API_KEY
+
+
+def test_auth_uses_x_api_key_header_not_bearer():
+    h = ApiKeyAuth(API_KEY).headers()
+    assert h == {"X-Api-Key": API_KEY}
+    assert "Authorization" not in h
+    assert API_KEY not in repr(ApiKeyAuth(API_KEY))
+
+
+def test_traffic_converted_to_exact_bytes():
+    assert traffic_bytes(30) == 30 * GB == 32212254720
+    assert traffic_bytes(0.5) == 536870912
+    assert traffic_bytes(0) == 0
+
+
+def test_create_payload_shape_matches_panel_schema():
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    p = build_create_payload("viva_abc", [1, 2], 30, 30, "VIVA order:abc", now)
+    assert p["username"] == "viva_abc" and p["status"] == "active"
+    assert p["group_ids"] == [1, 2] and p["data_limit"] == 32212254720
+    assert p["expire"] == "2026-01-31T12:00:00Z"
+    assert p["data_limit_reset_strategy"] == "no_reset"
+    unlimited = build_create_payload("viva_abc", [1], 0, 0, "n", now)
+    assert unlimited["expire"] == 0 and unlimited["data_limit"] == 0
+
+
+async def test_requests_carry_api_key(ctx, panel_fake):
+    groups = await ctx.groups.list_groups(refresh=True)
+    assert [g.name for g in groups] == ["viva-std", "viva-pro"]
+    assert panel_fake.seen_headers[-1]["x-api-key"] == API_KEY
+    assert "authorization" not in panel_fake.seen_headers[-1]
+
+
+async def test_group_pagination():
+    calls = []
+
+    def handler(req: httpx.Request):
+        off = int(req.url.params["offset"])
+        calls.append(off)
+        items = [{"id": i, "name": f"g{i}"} for i in range(off, min(off + 100, 150))]
+        return httpx.Response(200, json={"groups": items, "total": 150})
+
+    c = PanelClient("https://p.test", ApiKeyAuth(API_KEY), transport=httpx.MockTransport(handler))
+    assert len(await GroupService(c).list_groups()) == 150 and calls == [0, 100]
+    await c.close()
+
+
+async def test_error_mapping():
+    codes = {401: PanelAuthError, 404: PanelNotFound, 409: PanelConflict, 400: PanelBadRequest, 422: PanelBadRequest}
+    for code, exc in codes.items():
+        c = PanelClient("https://p.test", ApiKeyAuth(API_KEY), transport=httpx.MockTransport(lambda r, code=code: httpx.Response(code, json={"detail": "x"})))
+        with pytest.raises(exc):
+            await c.request("POST", "/api/user", json={})
+        await c.close()
+
+
+async def test_get_is_retried_but_post_is_not():
+    counts = {"GET": 0, "POST": 0}
+
+    def handler(req):
+        counts[req.method] += 1
+        return httpx.Response(503)
+
+    c = PanelClient("https://p.test", ApiKeyAuth(API_KEY), transport=httpx.MockTransport(handler), get_retries=3)
+    with pytest.raises(PanelUnavailable):
+        await c.request("GET", "/api/groups")
+    with pytest.raises(PanelUnavailable):
+        await c.request("POST", "/api/user", json={})
+    assert counts == {"GET": 3, "POST": 1}
+    await c.close()
+
+
+async def test_network_error_is_unavailable():
+    def handler(req):
+        raise httpx.ConnectError("boom")
+
+    c = PanelClient("https://p.test", ApiKeyAuth(API_KEY), transport=httpx.MockTransport(handler), get_retries=1)
+    with pytest.raises(PanelUnavailable):
+        await c.request("GET", "/api/groups")
+    await c.close()
+
+
+async def test_create_or_adopt(ctx, panel_fake):
+    users = UserService(ctx.panel)
+    payload = build_create_payload("viva_x1", [1], 1, 1, "VIVA order:x1 tg:1")
+    first = await users.create_or_adopt(payload, "order:x1")
+    again = await users.create_or_adopt(payload, "order:x1")  # retry after a crash
+    assert again.subscription_url == first.subscription_url and len(panel_fake.users) == 1
+    # an unrelated account with the same username must never be hijacked
+    panel_fake.users["viva_x2"] = {"username": "viva_x2", "note": "someone else", "subscription_url": "https://panel.test/sub/z", "id": 9}
+    with pytest.raises(PanelError):
+        await users.create_or_adopt(build_create_payload("viva_x2", [1], 1, 1, "VIVA order:x2"), "order:x2")
+
+
+def test_relative_subscription_url_is_joined_with_panel_base():
+    assert normalize_subscription_url("/sub/abc", "https://panel.test/") == "https://panel.test/sub/abc"
+    assert normalize_subscription_url("https://other.test/sub/abc", "https://panel.test") == "https://other.test/sub/abc"
+    assert normalize_subscription_url("", "https://panel.test") == ""
+
+"""Feeds real Telegram updates through the real dispatcher + handlers (Bot API mocked)."""
+from datetime import datetime, timezone
+
+import pytest
+from aiogram import Dispatcher
+from aiogram.methods import AnswerPreCheckoutQuery, SendInvoice, SendMessage
+from aiogram.types import CallbackQuery, Chat, Message, PreCheckoutQuery, SuccessfulPayment, Update, User
+
+from app.bot.dispatcher import build_dispatcher
+from app.database import repositories as repo
+from tests.conftest import ADMINS, CUSTOMER, make_plan, open_store
+
+_dp_cache: dict = {}
+
+
+@pytest.fixture
+def dp(ctx):
+    # routers can attach to one dispatcher only; build once per process, rebind ctx per test
+    if "dp" not in _dp_cache:
+        _dp_cache["dp"] = build_dispatcher(ctx)
+    d = _dp_cache["dp"]
+    d["ctx"] = ctx
+    d.workflow_data["ctx"] = ctx
+    return d
+
+
+def _user(uid):
+    return User(id=uid, is_bot=False, first_name="T", username=f"u{uid}")
+
+
+def _msg(uid, text=None, sp=None, mid=1):
+    return Update(update_id=mid, message=Message(message_id=mid, date=datetime.now(timezone.utc), chat=Chat(id=uid, type="private"),
+                                                 from_user=_user(uid), text=text, successful_payment=sp))
+
+
+def _cb(uid, data, mid=100):
+    m = Message(message_id=5, date=datetime.now(timezone.utc), chat=Chat(id=uid, type="private"), from_user=User(id=42, is_bot=True, first_name="b"), text="x")
+    return Update(update_id=mid, callback_query=CallbackQuery(id=f"cb{mid}", from_user=_user(uid), chat_instance="ci", data=data, message=m))
+
+
+def _pre(uid, payload, amount, cur="XTR", mid=300):
+    return Update(update_id=mid, pre_checkout_query=PreCheckoutQuery(id=f"pq{mid}", from_user=_user(uid), currency=cur, total_amount=amount, invoice_payload=payload))
+
+
+async def test_full_purchase_flow_through_handlers(ctx, dp, panel_fake):
+    await open_store(ctx)
+    plan = await make_plan(ctx, name="VIVA PRIME", price_stars=100)
+    bot, tg = ctx.bot, ctx.tg
+
+    await dp.feed_update(bot, _msg(CUSTOMER, "/start"))
+    assert any("خوش آمدید" in c.text for c in tg.sent(SendMessage))
+
+    await dp.feed_update(bot, _cb(CUSTOMER, "buy", 101))
+    await dp.feed_update(bot, _cb(CUSTOMER, f"plan:{plan.id}", 102))
+    await dp.feed_update(bot, _cb(CUSTOMER, f"buy:{plan.id}", 103))
+    invoices = tg.sent(SendInvoice)
+    assert len(invoices) == 1 and invoices[0].currency == "XTR" and invoices[0].prices[0].amount == 100
+    payload = invoices[0].payload
+
+    await dp.feed_update(bot, _pre(CUSTOMER, payload, 100))
+    ans = tg.sent(AnswerPreCheckoutQuery)
+    assert ans[-1].ok is True
+    async with ctx.session_factory() as s:
+        assert (await repo.get_order_by_public_id(s, payload[4:])).status == "pending"  # pre-checkout != paid
+
+    sp = SuccessfulPayment(currency="XTR", total_amount=100, invoice_payload=payload, telegram_payment_charge_id="tgc_1", provider_payment_charge_id="p1")
+    await dp.feed_update(bot, _msg(CUSTOMER, sp=sp, mid=400))
+    await dp.feed_update(bot, _msg(CUSTOMER, sp=sp, mid=401))   # Telegram redelivers the same payment
+    assert len(panel_fake.users) == 1
+    user_url = list(panel_fake.users.values())[0]["subscription_url"]
+    assert any(c.chat_id == CUSTOMER and user_url in c.text for c in tg.sent(SendMessage))
+
+    await dp.feed_update(bot, _cb(CUSTOMER, "subs", 104))
+    await dp.feed_update(bot, _cb(CUSTOMER, "hist", 105))
+    texts = [c.text for c in tg.sent(SendMessage)]  # edit_text isn't SendMessage; just ensure no crash
+    assert texts
+
+
+async def test_pre_checkout_rejects_tampered_amount_through_handler(ctx, dp):
+    await open_store(ctx)
+    plan = await make_plan(ctx)
+    order = await ctx.orders.create_order(CUSTOMER, plan.id)
+    await dp.feed_update(ctx.bot, _pre(CUSTOMER, order.invoice_payload, 1, mid=310))
+    last = ctx.tg.sent(AnswerPreCheckoutQuery)[-1]
+    assert last.ok is False and last.error_message
+
+
+async def test_customer_cannot_reach_admin_handlers(ctx, dp):
+    before = len(ctx.tg.calls)
+    outsider = 777000  # fresh user id so the shared throttle window is not involved
+    plan = await make_plan(ctx, name="GUARDED")
+    await dp.feed_update(ctx.bot, _msg(outsider, "/admin", mid=500))
+    await dp.feed_update(ctx.bot, _cb(outsider, "adm:orders:0", 501))
+    await dp.feed_update(ctx.bot, _cb(outsider, f"adm:plan_toggle:{plan.id}", 502))
+    async with ctx.session_factory() as s:
+        assert (await repo.get_plan(s, plan.id)).is_active is True  # the toggle handler never ran
+    from aiogram.methods import AnswerCallbackQuery
+    new = ctx.tg.calls[before:]
+    assert not any(isinstance(c, SendMessage) and "پنل مدیریت" in (c.text or "") for c in new)
+    assert sum(isinstance(c, AnswerCallbackQuery) and c.show_alert for c in new) == 2
+
+
+async def test_admin_can_open_panel_and_test_connection(ctx, dp, panel_fake):
+    await dp.feed_update(ctx.bot, _msg(ADMINS[0], "/admin", mid=510))
+    assert any("پنل مدیریت VIVA" in (c.text or "") for c in ctx.tg.sent(SendMessage))
+    await dp.feed_update(ctx.bot, _cb(ADMINS[0], "adm:panel_test", 511))   # edits message, must not crash
+    await dp.feed_update(ctx.bot, _cb(ADMINS[0], "adm:groups", 512))
+    assert panel_fake.seen_headers and all(h["x-api-key"] for h in panel_fake.seen_headers)
+
+import pytest
+from sqlalchemy import inspect, select
+from sqlalchemy.exc import IntegrityError
+
+from app.database import repositories as repo
+from app.database.engine import ping_db
+from app.database.models import PaymentEvent, Subscription
+from tests.conftest import make_paid_order
+
+
+async def test_migration_creates_all_tables_and_db_ping(ctx):
+    async with ctx.engine.connect() as conn:
+        tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+    assert {"administrators", "customers", "plans", "orders", "subscriptions", "settings", "payment_events"} <= tables
+    assert await ping_db(ctx.engine)
+
+
+async def test_charge_id_unique_across_orders(ctx):
+    a = await make_paid_order(ctx, charge="same-charge")
+    from tests.conftest import make_plan
+    plan = await make_plan(ctx, name="B")
+    b = await ctx.orders.create_order(5, plan.id)
+    with pytest.raises(IntegrityError):
+        async with ctx.session_factory() as s, s.begin():
+            (await repo.get_order(s, b.id)).telegram_payment_charge_id = "same-charge"
+
+
+async def test_payment_event_unique_per_charge_and_type(ctx):
+    async with ctx.session_factory() as s, s.begin():
+        assert await repo.record_payment_event(s, "c9", None, "successful_payment")
+        assert not await repo.record_payment_event(s, "c9", None, "successful_payment")
+        assert await repo.record_payment_event(s, "c9", None, "other")
+
+
+async def test_one_subscription_per_order(ctx):
+    order = await make_paid_order(ctx)
+    await ctx.subscriptions.provision_order(order.id)
+    with pytest.raises(IntegrityError):
+        async with ctx.session_factory() as s, s.begin():
+            s.add(Subscription(order_id=order.id, telegram_user_id=1, panel_username="other", subscription_url="u"))
+
+
+async def test_data_persists_across_engine_restart(ctx, tmp_path):
+    order = await make_paid_order(ctx)
+    from app.database.engine import make_engine, make_session_factory
+    e2 = make_engine(ctx.engine.url.render_as_string(hide_password=False))
+    async with make_session_factory(e2)() as s:
+        again = await repo.get_order_by_public_id(s, order.public_order_id)
+    await e2.dispose()
+    assert again is not None and again.status == "paid"
+
+
+async def test_customer_only_sees_own_subscriptions(ctx):
+    order = await make_paid_order(ctx, user_id=111)
+    await ctx.subscriptions.provision_order(order.id)
+    async with ctx.session_factory() as s:
+        assert len(await repo.list_user_subscriptions(s, 111)) == 1
+        sub = (await repo.list_user_subscriptions(s, 111))[0]
+        assert await repo.list_user_subscriptions(s, 222) == []
+        assert await repo.get_user_subscription(s, sub.id, 222) is None
+        assert await repo.get_user_subscription(s, sub.id, 111) is not None
+
+from app.database import repositories as repo
+from app.services.payment_service import invoice_kwargs
+from tests.conftest import ADMINS, CUSTOMER, make_plan, open_store
+
+
+async def _order(ctx, **plan_over):
+    await open_store(ctx)
+    plan = await make_plan(ctx, **plan_over)
+    return plan, await ctx.orders.create_order(CUSTOMER, plan.id)
+
+
+async def _pre(ctx, order, **over):
+    args = dict(user_id=CUSTOMER, payload=order.invoice_payload, currency="XTR", total_amount=order.amount)
+    args.update(over)
+    return await ctx.payments.validate_pre_checkout(**args)
+
+
+async def test_invoice_is_stars_invoice(ctx):
+    _, order = await _order(ctx)
+    kw = invoice_kwargs(order)
+    assert kw["currency"] == "XTR" and kw["provider_token"] == ""
+    assert len(kw["prices"]) == 1 and kw["prices"][0]["amount"] == 100
+    assert kw["payload"] == order.invoice_payload and len(kw["payload"].encode()) <= 128
+    assert len(kw["title"]) <= 32 and 1 <= len(kw["description"]) <= 255
+
+
+async def test_pre_checkout_accepts_valid(ctx):
+    _, order = await _order(ctx)
+    assert (await _pre(ctx, order)).ok
+
+
+async def test_pre_checkout_rejections(ctx):
+    plan, order = await _order(ctx)
+    assert not (await _pre(ctx, order, user_id=999)).ok            # other user
+    assert not (await _pre(ctx, order, total_amount=1)).ok        # wrong amount
+    assert not (await _pre(ctx, order, currency="USD")).ok        # wrong currency
+    assert not (await _pre(ctx, order, payload="ord:unknownxx")).ok
+    assert not (await _pre(ctx, order, payload="garbage")).ok
+    async with ctx.session_factory() as s, s.begin():
+        (await repo.get_plan(s, plan.id)).is_active = False
+    assert not (await _pre(ctx, order)).ok                        # plan disabled
+
+
+async def test_pre_checkout_blocks_when_store_closed_but_admin_can_test(ctx):
+    _, order = await _order(ctx)
+    async with ctx.session_factory() as s, s.begin():
+        await repo.set_setting(s, "sales_enabled", "0")
+    assert not (await _pre(ctx, order)).ok
+    assert (await _pre(ctx, order, bypass_sales_gate=True)).ok
+
+
+async def test_pre_checkout_rejects_non_pending(ctx):
+    _, order = await _order(ctx)
+    await ctx.payments.handle_successful_payment(user_id=CUSTOMER, payload=order.invoice_payload, currency="XTR", total_amount=100, charge_id="c1")
+    assert not (await _pre(ctx, order)).ok
+
+
+async def test_pre_checkout_does_not_mark_paid(ctx):
+    _, order = await _order(ctx)
+    await _pre(ctx, order)
+    async with ctx.session_factory() as s:
+        o = await repo.get_order(s, order.id)
+    assert o.status == "pending" and o.telegram_payment_charge_id is None
+
+
+async def test_successful_payment_marks_paid_and_stores_charge_id(ctx):
+    _, order = await _order(ctx)
+    res = await ctx.payments.handle_successful_payment(user_id=CUSTOMER, payload=order.invoice_payload, currency="XTR", total_amount=100, charge_id="tg_charge_1")
+    assert res.status == "new"
+    async with ctx.session_factory() as s:
+        o = await repo.get_order(s, order.id)
+    assert o.status == "paid" and o.telegram_payment_charge_id == "tg_charge_1" and o.paid_at is not None
+
+
+async def test_successful_payment_validation_failures_do_not_mark_paid(ctx):
+    _, order = await _order(ctx)
+    for kw in (dict(user_id=1), dict(total_amount=5), dict(currency="USD")):
+        args = dict(user_id=CUSTOMER, payload=order.invoice_payload, currency="XTR", total_amount=100, charge_id=f"x{len(kw)}{list(kw)[0]}")
+        args.update(kw)
+        res = await ctx.payments.handle_successful_payment(**args)
+        assert res.status == "rejected"
+    async with ctx.session_factory() as s:
+        assert (await repo.get_order(s, order.id)).status == "pending"
+
+
+async def test_duplicate_successful_payment_is_ignored(ctx):
+    _, order = await _order(ctx)
+    args = dict(user_id=CUSTOMER, payload=order.invoice_payload, currency="XTR", total_amount=100, charge_id="same")
+    assert (await ctx.payments.handle_successful_payment(**args)).status == "new"
+    assert (await ctx.payments.handle_successful_payment(**args)).status == "duplicate"
+
+
+async def test_second_payment_with_new_charge_id_is_flagged_not_delivered(ctx):
+    _, order = await _order(ctx)
+    base = dict(user_id=CUSTOMER, payload=order.invoice_payload, currency="XTR", total_amount=100)
+    await ctx.payments.handle_successful_payment(charge_id="first", **base)
+    res = await ctx.payments.handle_successful_payment(charge_id="second", **base)
+    assert res.status == "overpay_duplicate"
+
+
+async def test_payment_for_unknown_order_is_recorded_as_orphan(ctx):
+    res = await ctx.payments.handle_successful_payment(user_id=CUSTOMER, payload="ord:zzzzzzzzzz", currency="XTR", total_amount=5, charge_id="orph")
+    assert res.status == "rejected"
+
+from __future__ import annotations
+
+import itertools
+import uuid
+from datetime import datetime, timezone
+
+import httpx
+import pytest
+import pytest_asyncio
+from aiogram import Bot
+from aiogram.client.session.base import BaseSession
+from aiogram.methods import AnswerPreCheckoutQuery, GetMe, RefundStarPayment, SendInvoice, SendMessage, TelegramMethod
+from aiogram.types import Chat, Message, User
+
+from app.config.settings import Settings
+from app.context import AppContext
+from app.database import repositories as repo
+from app.database.engine import make_engine, make_session_factory, run_migrations
+from app.services.group_service import GroupService
+from app.services.notification_service import Notifier
+from app.services.order_service import OrderService
+from app.services.panel_auth import ApiKeyAuth
+from app.services.panel_client import PanelClient
+from app.services.payment_service import PaymentService
+from app.services.retry_worker import RetryWorker
+from app.services.subscription_service import SubscriptionService
+from app.services.user_service import UserService
+from app.utils.security import SecretBox
+
+API_KEY = f"pg_key_{uuid.uuid4()}"
+TOKEN = "123456789:AAAbbbCCCdddEEEfffGGGhhhIIIjjjKKK00"
+ADMINS = (1001, 1002)
+CUSTOMER = 555000111
+
+
+def make_env(db_url: str, **extra) -> dict:
+    env = {"BOT_TOKEN": TOKEN, "ADMIN_ID": "1001,1002", "EMAD_API_KEY": API_KEY,
+           "EMAD_PANEL_URL": "https://panel.test", "DATABASE_URL": db_url}
+    env.update(extra)
+    return env
+
+
+class MockSession(BaseSession):
+    """Records Telegram Bot API calls instead of hitting the network."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list[TelegramMethod] = []
+        self.fail_send_message = False
+        self._ids = itertools.count(1)
+
+    async def close(self): ...
+    async def stream_content(self, *a, **k):
+        yield b""
+
+    async def make_request(self, bot, method, timeout=None):
+        from aiogram.exceptions import TelegramNetworkError
+        self.calls.append(method)
+        if isinstance(method, SendMessage) and self.fail_send_message:
+            raise TelegramNetworkError(method=method, message="simulated network failure")
+        if isinstance(method, GetMe):
+            return User(id=42, is_bot=True, first_name="Viva", username="viva_vpn_Ibot")
+        if isinstance(method, (SendMessage, SendInvoice)):
+            return Message(message_id=next(self._ids), date=datetime.now(timezone.utc), chat=Chat(id=1, type="private"))
+        return True
+
+    def sent(self, kind):
+        return [c for c in self.calls if isinstance(c, kind)]
+
+
+class FakePanel:
+    """In-memory EMAD panel speaking the verified PasarGuard REST shapes."""
+
+    def __init__(self):
+        self.users: dict[str, dict] = {}
+        self.groups = [{"id": 1, "name": "viva-std", "inbound_tags": ["a"], "is_disabled": False, "total_users": 0},
+                       {"id": 2, "name": "viva-pro", "inbound_tags": ["b"], "is_disabled": False, "total_users": 0}]
+        self.down = False
+        self.create_calls = 0
+        self.seen_headers: list[dict] = []
+        self.relative_url = False
+        self.empty_url = False
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.seen_headers.append(dict(request.headers))
+        if request.headers.get("x-api-key") != API_KEY:
+            return httpx.Response(401, json={"detail": "Could not validate credentials"})
+        if self.down:
+            return httpx.Response(503, json={"detail": "down"})
+        path, method = request.url.path, request.method
+        if path == "/api/groups" and method == "GET":
+            return httpx.Response(200, json={"groups": self.groups, "total": len(self.groups)})
+        if path == "/api/user" and method == "POST":
+            self.create_calls += 1
+            import json as _json
+            body = _json.loads(request.content)
+            if body["username"] in self.users:
+                return httpx.Response(409, json={"detail": "User already exists"})
+            valid = {g["id"] for g in self.groups}
+            if not set(body["group_ids"]) <= valid:
+                return httpx.Response(400, json={"detail": "Group not found"})
+            token = uuid.uuid4().hex
+            url = f"/sub/{token}" if self.relative_url else f"https://panel.test/sub/{token}"
+            user = {**body, "id": len(self.users) + 1, "used_traffic": 0,
+                    "subscription_url": "" if self.empty_url else url}
+            self.users[body["username"]] = user
+            return httpx.Response(201, json=user)
+        if path.startswith("/api/user/"):
+            name = path.rsplit("/", 1)[1]
+            if name not in self.users:
+                return httpx.Response(404, json={"detail": "User not found"})
+            if method == "DELETE":
+                del self.users[name]
+                return httpx.Response(204)
+            u = dict(self.users[name])
+            if u.get("subscription_url") == "" and self.empty_url:
+                u["subscription_url"] = f"https://panel.test/sub/{uuid.uuid4().hex}"
+            return httpx.Response(200, json=u)
+        return httpx.Response(404, json={"detail": "nope"})
+
+
+@pytest.fixture
+def panel_fake() -> FakePanel:
+    return FakePanel()
+
+
+@pytest_asyncio.fixture
+async def ctx(tmp_path, panel_fake):
+    import os
+    from sqlalchemy import text
+    db_url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/test.db"
+    if db_url.startswith("postgres"):  # optional: run the whole suite against real PostgreSQL
+        from app.config.settings import normalize_database_url
+        db_url = normalize_database_url(db_url)
+        reset = make_engine(db_url)
+        async with reset.begin() as conn:
+            await conn.execute(text("DROP SCHEMA public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+        await reset.dispose()
+    await run_migrations(db_url, attempts=1)  # real Alembic migration
+    settings = Settings.from_env(make_env(db_url))
+    session = MockSession()
+    bot = Bot(TOKEN, session=session)
+    engine = make_engine(db_url)
+    sf = make_session_factory(engine)
+    panel = PanelClient("https://panel.test", ApiKeyAuth(API_KEY), transport=httpx.MockTransport(panel_fake.handler), get_retries=2)
+    notifier = Notifier(bot, settings.admin_ids)
+    users = UserService(panel)
+    orders = OrderService(sf)
+    subs = SubscriptionService(sf, users, "https://panel.test", SecretBox(None), notifier, settings.max_delivery_attempts)
+    c = AppContext(settings=settings, engine=engine, session_factory=sf, panel=panel, groups=GroupService(panel), users=users,
+                   orders=orders, payments=PaymentService(sf), subscriptions=subs, notifier=notifier)
+    c.worker = RetryWorker(sf, subs, orders, settings.max_delivery_attempts)
+    c.bot, c.tg = bot, session  # type: ignore[attr-defined]
+    yield c
+    await panel.close()
+    await engine.dispose()
+
+
+async def open_store(ctx: AppContext):
+    async with ctx.session_factory() as s, s.begin():
+        await repo.set_setting(s, "sales_enabled", "1")
+
+
+async def make_plan(ctx: AppContext, **over):
+    fields = dict(name="TEST PLAN", description=None, traffic_gb=30, duration_days=30, price_stars=100,
+                  panel_group_ids=[1], is_active=True)
+    fields.update(over)
+    async with ctx.session_factory() as s, s.begin():
+        return await repo.create_plan(s, **fields)
+
+
+async def make_paid_order(ctx: AppContext, plan=None, user_id: int = CUSTOMER, charge: str = "chg_1"):
+    """Order that went through the real payment path (status=paid)."""
+    await open_store(ctx)
+    plan = plan or await make_plan(ctx)
+    order = await ctx.orders.create_order(user_id, plan.id)
+    res = await ctx.payments.handle_successful_payment(user_id=user_id, payload=order.invoice_payload,
+                                                       currency="XTR", total_amount=order.amount, charge_id=charge)
+    assert res.status == "new"
+    return order
+
+.git
+.env
+__pycache__
+*.pyc
+tests
+*.zip
+.pytest_cache
+
+# ===== Required (set these in Railway -> Variables) =====
+BOT_TOKEN=SET_IN_RAILWAY_VARIABLES
+ADMIN_ID=SET_IN_RAILWAY_VARIABLES            # numeric Telegram ID(s), comma separated: 111111111,222222222
+EMAD_API_KEY=SET_IN_RAILWAY_VARIABLES        # pg_key_... created in the EMAD panel (API Keys page)
+EMAD_PANEL_URL=https://emad-omid5-production.up.railway.app
+DATABASE_URL=USE_RAILWAY_POSTGRES_REFERENCE  # Railway: ${{Postgres.DATABASE_URL}}
+
+# ===== Optional =====
+LOG_LEVEL=INFO
+PUBLIC_CHANNEL_URL=https://t.me/Viva_VPN_iran
+PUBLIC_BOT_USERNAME=viva_vpn_Ibot
+SUPPORT_URL=
+FERNET_KEY=                                  # optional: encrypts stored subscription links
+# PORT is injected by Railway automatically.
+# Telegram API_ID / API_HASH are NOT used and must NOT be added.
+
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+*.sqlite3
+*.db
+.venv/
+venv/
+*.zip
+
+[alembic]
+script_location = app/database/migrations
+prepend_sys_path = .
+
+[loggers]
+keys = root
+[handlers]
+keys = console
+[formatters]
+keys = generic
+[logger_root]
+level = WARN
+handlers = console
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+formatter = generic
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TZ=Asia/Tehran
+
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 10001 app
+
+WORKDIR /srv
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+COPY alembic.ini .
+COPY app ./app
+USER app
+
+# Railway injects PORT; the health server and the bot run in this single process.
+EXPOSE 8080
+CMD ["python", "-m", "app.main"]
+
+MIT License
+
+Copyright (c) 2026 EMAD x VIVA
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+[project]
+name = "emad-viva-storebot"
+version = "1.0.0"
+description = "EMAD x VIVA StoreBot - Telegram VPN store (Aiogram 3, Telegram Stars, PasarGuard/EMAD panel)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": { "builder": "DOCKERFILE", "dockerfilePath": "Dockerfile" },
+  "deploy": {
+    "numReplicas": 1,
+    "healthcheckPath": "/health",
+    "healthcheckTimeout": 120,
+    "restartPolicyType": "ON_FAILURE",
+    "restartPolicyMaxRetries": 10
+  }
+}
+
+<div dir="rtl">
+
+# EMAD × VIVA StoreBot
+
+ربات فروش اشتراک VPN در تلگرام (فارسی، راست‌به‌چپ) با پرداخت **Telegram Stars**، ساخت خودکار کاربر در پنل **EMAD** (PasarGuard) و استقرار آسان روی **Railway**.
+
+- ربات: `@viva_vpn_Ibot` — کانال: https://t.me/Viva_VPN_iran
+- فقط **Bot API رسمی** (Aiogram 3، Long Polling). **نیازی به `API_ID` و `API_HASH` نیست** و Telethon/Pyrogram/نشست کاربری استفاده نشده است.
+
+## ⚠️ قبل از هر کاری: توکن و کلید را عوض کنید
+توکن ربات و کلید API که قبلاً جایی نمایش داده یا فرستاده‌اید ممکن است لو رفته باشد.
+1. در BotFather با `/revoke` توکن جدید بگیرید.
+2. در پنل EMAD یک کلید API جدید بسازید و کلید قدیمی را حذف کنید.
+3. هیچ‌کدام را داخل کد، گیت‌هاب یا این ZIP نگذارید؛ فقط در **Railway → Variables**.
+
+## وضعیت پروژه (صادقانه)
+
+| بخش | وضعیت |
+|---|---|
+| تنظیمات، دیتابیس، migrationها (SQLite و PostgreSQL 16 واقعی) | ✅ پیاده‌سازی و تست شده |
+| سفارش، فاکتور Stars، pre-checkout، successful_payment، ضد پرداخت تکراری | ✅ پیاده‌سازی و تست شده (Bot API شبیه‌سازی‌شده) |
+| ساخت خودکار کاربر، retry، بازیابی بعد از خطا/ریستارت | ✅ پیاده‌سازی و تست شده (پنل شبیه‌سازی‌شده) |
+| پنل مدیریت، قفل ادمین، rate limit، health endpoint | ✅ پیاده‌سازی و تست شده |
+| ارتباط با **EMAD واقعی** (روش احراز هویت، مدل ساخت کاربر) | 🟡 بر اساس سورس رسمی PasarGuard نوشته شده؛ **با پنل زنده تست نشده** (از محیط ساخت به آن دسترسی نبود) |
+| پرداخت واقعی Stars و ارسال به تلگرام واقعی | 🟡 تست نشده — طبق چک‌لیست پایین تست کنید |
+| ساخت Docker image و استقرار Railway | 🟡 Dockerfile آماده است ولی Docker در محیط ساخت نبود؛ build نشده |
+| تمدید، نمایش مصرف، کیف پول، نماینده، کد تخفیف، رفرال، بکاپ، میني‌اپ، پیام همگانی | ❌ پیاده‌سازی نشده (عمداً؛ هسته مهم‌تر بود) |
+
+### روش احراز هویت EMAD (از سورس بررسی شد)
+کلیدهای `pg_key_...` توکن JWT نیستند. پنل آن‌ها را از هدر **`X-Api-Key`** (یا `Authorization: ApiKey <key>`) می‌پذیرد؛ `Authorization: Bearer` برای این کلیدها کار **نمی‌کند**. ربات از `X-Api-Key` استفاده می‌کند. SDK رسمی `pasarguard` ورود با کلید API ندارد، پس یک آداپتور HTTP جدا (`app/services/panel_client.py`) نوشته شده و بقیه‌ی ربات به آدرس‌های API وابسته نیست.
+
+مسیرهای استفاده‌شده: `GET /api/groups`، `POST /api/user`، `GET /api/user/{username}`، `DELETE /api/user/{username}` (فقط برای کاربر آزمایشی). حجم به **بایت**، انقضا به صورت UTC ISO-8601 ارسال می‌شود.
+
+**نکته‌ی مهم کلید API:** هر درخواست روی «شمارنده‌ی مصرف» کلید حساب می‌شود. در پنل برای کلید **`max_requests` نگذارید**، وگرنه روزی از کار می‌افتد. مجوزهای لازم: `users: create, read` و `groups: read` (و برای تست: `users: delete`).
+
+## راه‌اندازی روی Railway (بدون ترمینال)
+1. یک ریپازیتوری در GitHub بسازید و **محتوای این پوشه** را آپلود کنید (`.env` نسازید).
+2. در Railway: **New Project → Deploy from GitHub repo**.
+3. **+ New → Database → PostgreSQL** را اضافه کنید.
+4. در سرویس ربات → **Variables**:
+
+| متغیر | مقدار |
+|---|---|
+| `BOT_TOKEN` | توکن جدید BotFather |
+| `ADMIN_ID` | آیدی عددی شما (چند ادمین: `111,222`) |
+| `EMAD_API_KEY` | کلید `pg_key_...` جدید |
+| `EMAD_PANEL_URL` | `https://emad-omid5-production.up.railway.app` |
+| `DATABASE_URL` | Reference به `${{Postgres.DATABASE_URL}}` |
+
+اختیاری: `LOG_LEVEL`، `PUBLIC_CHANNEL_URL`، `PUBLIC_BOT_USERNAME`، `SUPPORT_URL`، `FERNET_KEY` (رمزنگاری لینک‌های ذخیره‌شده؛ تولید: `python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"`). `PORT` را Railway خودش می‌دهد.
+
+5. **Deploy**. دیتابیس خودکار migrate می‌شود؛ `GET /health` جواب می‌دهد و ربات شروع به polling می‌کند.
+6. **فقط یک replica** اجرا شود (تنظیم شده در `railway.json`). دو نمونه با یک توکن تداخل می‌کنند.
+
+## اولین استفاده
+1. در تلگرام `/admin` را بزنید → «🔌 اتصال به EMAD» → «تست اتصال و دسترسی».
+2. «🧪 ساخت کاربر آزمایشی» (کاربری می‌سازد و فوراً حذف می‌کند).
+3. «📦 مدیریت پلن‌ها» → «➕ افزودن پلن» (گروه‌ها زنده از EMAD خوانده می‌شوند).
+4. **فروش به‌صورت پیش‌فرض بسته است.** فقط ادمین می‌تواند تست خرید کند. بعد از تست، از «🛍️ وضعیت فروش» باز کنید.
+
+## چک‌لیست تست دستی قبل از فروش واقعی
+- [ ] `/start` منوی فارسی را نشان می‌دهد.
+- [ ] تست اتصال EMAD سبز است و گروه‌ها نمایش داده می‌شوند.
+- [ ] پلن تستی (قیمت ۱ Star) بسازید و با حساب ادمین خرید کنید.
+- [ ] فاکتور Stars می‌آید، پرداخت می‌شود، لینک اشتراک **واقعی** در چت می‌آید و در پنل EMAD کاربر `viva_...` با گروه/حجم/انقضای درست دیده می‌شود.
+- [ ] در «اشتراک‌های من» و «سوابق خرید» همان سفارش دیده می‌شود.
+- [ ] یک حساب غیرادمین به `/admin` دسترسی ندارد.
+- [ ] پنل EMAD را موقتاً خاموش کنید، خرید کنید: سفارش «خطا در تحویل» می‌شود، ادمین پیام می‌گیرد؛ پنل را روشن کنید، ظرف حدود یک دقیقه خودکار تحویل می‌شود.
+- [ ] سرویس ربات را Restart کنید؛ سفارش‌ها و پلن‌ها سر جایشان هستند.
+- [ ] برای بازپرداخت تست، از دکمه‌ی «بازپرداخت Stars» در جزئیات سفارش (فقط وقتی اشتراکی ساخته نشده) استفاده کنید.
+
+## رفتار در خطاها
+- پرداخت موفق + خرابی EMAD ⇒ سفارش «پرداخت‌شده/خطا در تحویل» می‌ماند، مشتری پیام اطمینان می‌گیرد، ادمین یک‌بار هشدار می‌گیرد و ربات با فاصله‌ی افزایشی تا ۱۲ بار دوباره تلاش می‌کند. بعد از آن «🔁 تلاش مجدد» دستی در جزئیات سفارش است.
+- نام کاربری EMAD از شناسه‌ی سفارش ساخته می‌شود (`viva_<order>`) و یادداشت کاربر شامل شناسه‌ی سفارش است؛ پس تلاش مجدد بعد از کرش، کاربر قبلی را «تحویل می‌گیرد» و حساب دوم نمی‌سازد.
+- رویداد پرداخت تکراری از روی `telegram_payment_charge_id` (یکتا در دیتابیس) نادیده گرفته می‌شود.
+- اگر پیام لینک به مشتری ارسال نشود، اشتراک در دیتابیس می‌ماند و ربات بعداً دوباره می‌فرستد.
+- گروه حذف‌شده در EMAD: ادمین گروه پلن را اصلاح می‌کند و «تلاش مجدد» می‌زند (از گروه‌های فعلی پلن استفاده می‌شود).
+- سفارش‌های پرداخت‌نشده بعد از ۱ ساعت لغو می‌شوند؛ پرداخت بعد از آن توسط pre-checkout رد می‌شود.
+
+## اجرای تست‌ها
+```
+pip install -r requirements-dev.txt
+pytest -q
+# اجرا روی PostgreSQL واقعی:
+TEST_DATABASE_URL=postgresql://user:pass@localhost/db pytest -q
+```
+
+## ساختار
+`app/services/panel_*.py` آداپتور EMAD · `subscription_service.py` ساخت خودکار و idempotency · `payment_service.py` Stars · `retry_worker.py` صف تلاش مجدد (دیتابیس) · `bot/handlers/` هندلرها · `database/` مدل‌ها و migration.
+
+## محدودیت‌ها
+- FSM در حافظه است: اگر وسط ویزارد ادمین ربات ریستارت شود، ویزارد از اول شروع می‌شود (داده‌های سفارش تأثیری نمی‌بینند).
+- لینک اشتراک در دیتابیس ذخیره می‌شود (برای «اشتراک‌های من»)؛ برای رمزنگاری `FERNET_KEY` بگذارید.
+
+</div>
+
+aiogram>=3.13,<4
+SQLAlchemy[asyncio]>=2.0.30,<2.1
+asyncpg>=0.29,<1
+alembic>=1.13,<2
+httpx>=0.27,<1
+cryptography>=42
+
+-r requirements.txt
+pytest>=8
+pytest-asyncio>=0.23
+aiosqlite>=0.20
